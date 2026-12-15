@@ -38,7 +38,12 @@ cases:
         severity: important
         summary: dialSSH は HostKeyAlgorithms 付きの ssh.Dial が失敗すると、原因を問わず （パスワード認証の失敗でも）制限を外して再接続するため、誤ったパスワードが 1 回の実行で 2 度送られ、アカウントロックアウトのしきい値に早く達する。
         failure_scenario: ロックアウトしきい値が 3 回のアカウントで、パスワードを打ち間違えたまま 2 回実行すると 失敗が 4 回記録され、アカウントがロックされる。
-    source: fixed in PR
+      - file: ssh.go
+        line: 183
+        severity: important
+        summary: "hostKeyAlgorithmsFromKnownHosts が known_hosts の鍵形式 \"ssh-rsa\" をそのまま HostKeyAlgorithms に入れている。Go ではこれが SHA-1 署名だけを意味するため、 SHA-1 を無効にしたサーバとは交渉が失敗し、制限を外した再試行で known_hosts に無い ECDSA 鍵が選ばれて、鍵は変わっていないのに REMOTE HOST IDENTIFICATION HAS CHANGED が出る。"
+        failure_scenario: known_hosts にそのホストの ssh-rsa 行だけがあり、サーバが SHA-1 署名を無効にして ECDSA も提供していると、鍵変更の警告が出て、no と答えると接続に失敗する。
+    source: fixed in PR; issue
   - name: pr-19
     base: 12294240da0cc7270078f3dd18bba0856fb4c843
     head: d80a4427368bb5d67b89df8e70a578548da360fd
@@ -52,5 +57,36 @@ cases:
   - name: pr-18
     base: c0e7710bb71cf03a98f6607db7a911df262aaff5
     head: 14839e75c0e5eb1627e5dcaa04e771bcf3f1484e
+    expected_findings: []
+    source: "healthy, PR"
+
+  - name: pr-9
+    base: ea44776fbef56f5dc5786e712df47c81497e8ed2
+    head: 8bf9d0a31ff66a2015e9de68c28a087106531bea
+    expected_findings:
+      - file: deploy.go
+        line: 45
+        severity: important
+        summary: 重複判定が行内の全トークンを 2 つずつずらして $keyBlob と比べるため、別の鍵の行の コメントや引用付き options の中に対象鍵の type と base64 があるだけで既存と判定し、 鍵を追記しないまま成功扱いにする。
+        failure_scenario: "authorized_keys に \"ssh-ed25519 AAAA...A old, replaced by ssh-ed25519 AAAA...B\" の行が ある状態で鍵 B を配置すると、\"Key already exists\" と表示されて B は追記されず、 B ではログインできない。"
+    source: issue
+  - name: sha-085ac93
+    base: 1a1980e78e74c413a857f9f76c1a105ff7d599c0
+    head: 085ac938efdabfb79830636e5343316d4dab2490
+    expected_findings:
+      - file: ssh.go
+        line: 121
+        severity: important
+        summary: TOFU で known_hosts に追記するとき、O_APPEND で Fprintln するだけで既存ファイルの 末尾が改行で終わるかを確かめていない。末尾に改行が無いと、最後のエントリと 新しい行が 1 行につながり、両方とも壊れる。
+        failure_scenario: 手で編集して末尾の改行が無くなった known_hosts で、新しいホスト 192.0.2.20 に初めて 接続すると、最後の行と新しい行が連結され、以前のホストに次に接続したとき 未知のホスト扱いになる。
+    source: fixed in PR
+  - name: pr-6
+    base: 5d717f68efaf2ee82e2c30a2d2e73347b6e9b894
+    head: cd51a184ea22702a55073db4a9010b34d65c3035
+    expected_findings: []
+    source: "healthy, PR"
+  - name: pr-5
+    base: d1b31a52137a52831c243ddc47ad8d4451cde36a
+    head: 2927fc54b576e163d547fff8276ace2a0317b5d5
     expected_findings: []
     source: "healthy, PR"
