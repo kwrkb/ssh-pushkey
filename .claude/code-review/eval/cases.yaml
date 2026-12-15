@@ -1,0 +1,56 @@
+cases:
+  - name: sha-dc8324d
+    base: c7708e10cd23a0b88e67d78692f7c5e37014ec7d
+    head: dc8324d484ae6821b9dc58a2c56c52bdb01d0dab
+    expected_findings:
+      - file: deploy.go
+        line: 39
+        severity: important
+        summary: 一般ユーザーの .ssh に対し icacls $sshDir /inheritance:r で継承を外したうえで、 継承しない (F) の ACE だけを付けている。このため .ssh 内の既存ファイル （known_hosts・config・秘密鍵など）が継承していた ACE をすべて失い、 持ち主本人も読めなくなる。ディレクトリに付ける ACE には (OI)(CI) が必要。
+        failure_scenario: 一般ユーザーの .ssh に継承 ACL の id_ed25519 と known_hosts がある状態で鍵を配置すると、 両ファイルの ACE が空になり、そのユーザーがこのマシンから ssh を使おうとすると 秘密鍵を読めずに失敗する。
+    source: fixed in PR
+  - name: pr-3
+    base: 7bf6a7e203b17d1acd858760c14d35d7c9c957dc
+    head: b780bc614e0cefa0d0bce8a5cecc08bcdfb6120c
+    expected_findings:
+      - file: deploy.go
+        line: 128
+        severity: important
+        summary: "sshd -T -C に host=localhost,addr=127.0.0.1 を固定で渡しているため、 sshd_config に Match Address / Match Host があると、実際の接続元（非 loopback）ではなく loopback 接続の実効 AuthorizedKeysFile で判定し、sshd が読まないファイルへ鍵を書き込む。"
+        failure_scenario: sshd_config の Match Address 127.0.0.1 ブロックで AuthorizedKeysFile を administrators_authorized_keys にしている環境で、管理者が 192.0.2.10 から接続すると、 プローブは administrators_authorized_keys と判定してそこへ書くが、 その接続元に対して sshd が読むのは ~/.ssh/authorized_keys なので鍵認証が通らない。
+      - file: deploy.go
+        line: 88
+        severity: important
+        summary: "looksLikeNonWindows が \"sh:\" を出力全体への部分一致で探すため、Windows の PowerShell エラー出力に \"ssh:\" や \"Publish:\" など \"sh:\" を含む文字列があるだけで非 Windows と判定し、 ユーザーディレクトリへのフォールバックではなくエラーで中断する。"
+        failure_scenario: "Windows ホストで Admin 判定スクリプトが失敗し、エラー出力に \"ssh: ...\" の行が含まれると、 resolveKeyFileTarget が \"remote host does not appear to be Windows\" を返して終了し、 鍵が配置されない。"
+    source: issue
+  - name: sha-25ef3d2
+    base: f3d10041cbb64c84678326a0a69f05f29aad5a8b
+    head: 25ef3d248dc01ef3b27f7482dec583aeb0bb20f6
+    expected_findings:
+      - file: ssh.go
+        line: 182
+        severity: important
+        summary: hostKeyAlgorithmsFromKnownHosts がホスト行を完全一致（h == addr）でしか照合しないため、 ワイルドカード行に載ったホストが未登録扱いになり HostKeyAlgorithms の制限が nil になる。 knownhosts コールバック側はパターンを解釈するので、known_hosts に無い種別の鍵が選ばれると、 鍵は変わっていないのに REMOTE HOST IDENTIFICATION HAS CHANGED を表示する。
+        failure_scenario: "known_hosts に \"192.0.2.* ssh-ed25519 AAAA...\" だけがあり、サーバが rsa/ecdsa/ed25519 を 提供している場合、制限なしのネゴシエーションで ecdsa が選ばれ、鍵は変わっていないのに MITM 警告と known_hosts 更新の確認が出る。"
+      - file: ssh.go
+        line: 44
+        severity: important
+        summary: dialSSH は HostKeyAlgorithms 付きの ssh.Dial が失敗すると、原因を問わず （パスワード認証の失敗でも）制限を外して再接続するため、誤ったパスワードが 1 回の実行で 2 度送られ、アカウントロックアウトのしきい値に早く達する。
+        failure_scenario: ロックアウトしきい値が 3 回のアカウントで、パスワードを打ち間違えたまま 2 回実行すると 失敗が 4 回記録され、アカウントがロックされる。
+    source: fixed in PR
+  - name: pr-19
+    base: 12294240da0cc7270078f3dd18bba0856fb4c843
+    head: d80a4427368bb5d67b89df8e70a578548da360fd
+    expected_findings: []
+    source: "healthy, PR"
+  - name: pr-7
+    base: cd51a184ea22702a55073db4a9010b34d65c3035
+    head: ba573dde55d62df89a478180e488c60ee26e7058
+    expected_findings: []
+    source: "healthy, PR"
+  - name: pr-18
+    base: c0e7710bb71cf03a98f6607db7a911df262aaff5
+    head: 14839e75c0e5eb1627e5dcaa04e771bcf3f1484e
+    expected_findings: []
+    source: "healthy, PR"
