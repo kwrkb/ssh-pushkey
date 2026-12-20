@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+
+- Raised the `go` directive in `go.mod` from 1.27.3 to 1.27.5. Building from source (`go install`) now requires Go 1.27.5 or later, and release binaries are built with it. Go 1.27.4 (2026-11-10) and 1.27.5 (2026-12-08) include security fixes in `net/http`, `encoding/json`, `mime` and `mime/multipart` and in the toolchain. This tool imports none of these packages, so `govulncheck ./...` reports no reachable vulnerabilities under either version. The bump keeps both release pipelines on the same Go: GitHub builds with the `go` directive, while GitLab's `golang:1.27` image already resolves to 1.27.5. Termux's `golang` package is at 1.27.5, so `go install` there keeps working after `pkg upgrade`.
+
 ## [1.9.3] - 2026-11-15
 
 ### Fixed
