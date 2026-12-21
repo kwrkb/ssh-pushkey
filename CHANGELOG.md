@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.9.4] - 2026-12-22
+
 ### Changed
 
 - Raised the `go` directive in `go.mod` from 1.27.3 to 1.27.5. Building from source (`go install`) now requires Go 1.27.5 or later, and release binaries are built with it. Go 1.27.4 (2026-11-10) and 1.27.5 (2026-12-08) include security fixes in `net/http`, `encoding/json`, `mime` and `mime/multipart` and in the toolchain. This tool imports none of these packages, so `govulncheck ./...` reports no reachable vulnerabilities under either version. The bump keeps both release pipelines on the same Go: GitHub builds with the `go` directive, while GitLab's `golang:1.27` image already resolves to 1.27.5. Termux's `golang` package is at 1.27.5, so `go install` there keeps working after `pkg upgrade`.
@@ -266,7 +268,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Duplicate key detection
 - PowerShell remote execution via `-EncodedCommand` (UTF-16LE Base64)
 
-[Unreleased]: https://gitlab.com/kwrkb/ssh-pushkey/-/compare/v1.9.3...HEAD
+[Unreleased]: https://gitlab.com/kwrkb/ssh-pushkey/-/compare/v1.9.4...HEAD
+[1.9.4]: https://gitlab.com/kwrkb/ssh-pushkey/-/compare/v1.9.3...v1.9.4
 [1.9.3]: https://gitlab.com/kwrkb/ssh-pushkey/-/compare/v1.9.2...v1.9.3
 [1.9.2]: https://gitlab.com/kwrkb/ssh-pushkey/-/compare/v1.9.1...v1.9.2
 [1.9.1]: https://gitlab.com/kwrkb/ssh-pushkey/-/compare/v1.9.0...v1.9.1
