@@ -5,6 +5,7 @@ package main
 import (
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/rsa"
 	"fmt"
 	"net"
 	"os"
@@ -177,7 +178,7 @@ func TestIntegration_RemotePowerShell(t *testing.T) {
 	}
 	defer client.Close()
 
-	// 変数展開が正しく動くことを確認（-EncodedCommandの検証）
+	// 変数展開が正しく動くことを確認（スクリプトの受け渡しの検証）
 	output, err := runRemotePowerShell(client, "$x = 'hello'; Write-Output $x")
 	if err != nil {
 		t.Fatalf("PowerShell execution failed: %v", err)
@@ -209,7 +210,28 @@ func TestIntegration_AdminDetection(t *testing.T) {
 //
 // 鍵はテストごとにメモリ上で生成し、秘密鍵はディスクに書かない。復元に失敗して公開鍵の行が
 // 残っても、対応する秘密鍵はどこにも無いので何も認可しない。
+//
+// RSA 4096 は、スクリプトをコマンドラインに載せていた頃に、既定シェルが cmd.exe のホストで
+// 「The command line is too long.」になり配置できなかった鍵。
 func TestIntegration_KeyAuthAfterDeploy(t *testing.T) {
+	t.Run("ed25519", func(t *testing.T) {
+		_, priv, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatalf("generate ephemeral key: %v", err)
+		}
+		testKeyAuthAfterDeploy(t, priv)
+	})
+	t.Run("rsa4096", func(t *testing.T) {
+		priv, err := rsa.GenerateKey(rand.Reader, 4096)
+		if err != nil {
+			t.Fatalf("generate ephemeral key: %v", err)
+		}
+		testKeyAuthAfterDeploy(t, priv)
+	})
+}
+
+func testKeyAuthAfterDeploy(t *testing.T, priv any) {
+	t.Helper()
 	env := loadTestEnv(t)
 
 	client, err := dialSSH(env.user, env.host, env.port, env.password, true)
@@ -221,10 +243,6 @@ func TestIntegration_KeyAuthAfterDeploy(t *testing.T) {
 	// 期待する配置先と一致しなければ、鍵ファイルに触る前に止まる。
 	target := resolveExpectedTarget(t, client)
 
-	_, priv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatalf("generate ephemeral key: %v", err)
-	}
 	signer, err := ssh.NewSignerFromKey(priv)
 	if err != nil {
 		t.Fatalf("create signer: %v", err)

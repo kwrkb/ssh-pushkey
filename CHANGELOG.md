@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- RSA keys of 3072 bits or more can now be deployed to hosts whose OpenSSH default shell is `cmd.exe`, which is the Windows default. The deployment script, including the key, used to be passed on the command line, and with such a key it exceeded the 8,191-character limit of `cmd.exe`, so the tool stopped with `The command line is too long.` without changing anything on the host. The script is now sent over standard input, and the command line has a short fixed length whatever the key size. Ed25519, ECDSA and RSA 2048 keys, and hosts whose default shell is PowerShell, were not affected.
+
 ## [1.9.4] - 2026-12-22
 
 ### Changed

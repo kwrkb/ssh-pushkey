@@ -535,20 +535,49 @@ func encodePowerShellCommand(script string) string {
 	return base64.StdEncoding.EncodeToString(bytes)
 }
 
-// runRemotePowerShell はPowerShellスクリプトを-EncodedCommand経由で安全に実行する。
-func runRemotePowerShell(client *ssh.Client, script string) (string, error) {
-	encoded := encodePowerShellCommand(script)
-	command := fmt.Sprintf("powershell -NoProfile -EncodedCommand %s", encoded)
-	return runRemoteCommand(client, command)
+// powerShellCommandPrefix の -InputFormat None は、PowerShell 本体に標準入力を読ませない指定。
+// 無いと、本体も標準入力の終わりを待つため、スクリプトが終わっても応答が返らないことがある。
+const powerShellCommandPrefix = "powershell -NoProfile -InputFormat None -EncodedCommand "
+
+// powerShellBootstrap は、標準入力の 1 行で受け取ったスクリプトを実行する PowerShell。
+// スクリプト本体をコマンドラインに載せると、既定シェルが cmd.exe のホストでは 8,191 文字の上限を
+// 超え、RSA 3072 以上の鍵を配置できない。そのため、コマンドラインに載せるのはこの固定長の部分だけにする。
+//
+//   - 進捗表示を止める。標準エラーに出る進捗の CLIXML は改行で終わらず、結果マーカーの行頭に
+//     くっついて、行頭一致の判定（hasMarkerLine など）が外れることがある。
+//   - 読むのは 1 行だけにする。ReadToEnd や $input のように標準入力の終わり（EOF）を待つ読み方では、
+//     応答が返らなくなった例がある。
+//   - 最後に必ず exit する。無いと、-InputFormat None を付けていても止まることがある。終了コードは、
+//     -EncodedCommand が最後の文の成否から決める値（0 か 1）に揃える。
+//   - 行末の "." は、途中で切れたスクリプトを実行しないための終端。Base64 には現れない。
+//   - ドットソースで実行し、スクリプトを直接渡したときと同じスコープで動かす。
+const powerShellBootstrap = `$ProgressPreference = 'SilentlyContinue'
+$l = [Console]::In.ReadLine()
+if ($null -eq $l -or -not $l.EndsWith('.')) { Write-Output 'incomplete script received on stdin'; exit 1 }
+. ([scriptblock]::Create([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($l.TrimEnd('.')))))
+exit [int](-not $?)`
+
+// powerShellStdin はスクリプトを powerShellBootstrap が読む 1 行に変換する。
+// Base64 なので、リモートのコードページに左右されない。
+func powerShellStdin(script string) string {
+	return base64.StdEncoding.EncodeToString([]byte(script)) + ".\n"
 }
 
-func runRemoteCommand(client *ssh.Client, command string) (string, error) {
+// runRemotePowerShell はPowerShellスクリプトをリモートで安全に実行する。
+// 起動部を -EncodedCommand で、スクリプト本体を標準入力で渡す。
+// 1 本の接続で並行に呼ばないこと。並行に呼ぶと、まれに（実測で 100 回に 1 回ほど）応答が返らなくなる。
+func runRemotePowerShell(client *ssh.Client, script string) (string, error) {
+	return runRemoteCommand(client, powerShellCommandPrefix+encodePowerShellCommand(powerShellBootstrap), powerShellStdin(script))
+}
+
+func runRemoteCommand(client *ssh.Client, command, stdin string) (string, error) {
 	session, err := client.NewSession()
 	if err != nil {
 		return "", fmt.Errorf("failed to create session: %w", err)
 	}
 	defer session.Close()
 
+	session.Stdin = strings.NewReader(stdin)
 	output, err := session.CombinedOutput(command)
 	if err != nil {
 		return string(output), fmt.Errorf("command execution failed: %w\noutput: %s", err, output)
