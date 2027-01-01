@@ -12,8 +12,6 @@ Logs in with your own `ssh` command and automatically deploys your public key. A
 
 ## Installation
 
-> **v2 is a release candidate, and this page describes v2.** Scoop still installs v1.9.5, which has its own SSH client and supports password authentication only ([v1.9.5 README](https://github.com/kwrkb/ssh-pushkey/blob/v1.9.5/README.md)). To try v2, download [v2.0.0-rc.1](https://github.com/kwrkb/ssh-pushkey/releases/tag/v2.0.0-rc.1) or install it from source.
-
 On Windows, via [Scoop](https://scoop.sh/):
 
 ```powershell
@@ -33,7 +31,7 @@ go install github.com/kwrkb/ssh-pushkey/v2@latest
 
 ### Requirements
 
-ssh-pushkey v2 runs the OpenSSH client (`ssh`), so it must be on your `PATH`. Linux and macOS have it, and Windows 10/11 offers it under **Settings > System > Optional features > OpenSSH Client**. If you cannot install it, use [v1.9.5](https://github.com/kwrkb/ssh-pushkey/releases/tag/v1.9.5), which has its own SSH client but supports password authentication only.
+ssh-pushkey v2 runs the OpenSSH client (`ssh`), so it must be on your `PATH`. Linux and macOS have it, and Windows 10/11 offers it under **Settings > System > Optional features > OpenSSH Client**. If you cannot install it, use [v1.9.5](https://github.com/kwrkb/ssh-pushkey/releases/tag/v1.9.5), which has its own SSH client but supports password authentication only. v1 gets fixes for security and serious bugs only, until January 2028 at the latest.
 
 ## Usage
 
