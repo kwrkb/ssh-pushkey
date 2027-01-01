@@ -49,7 +49,7 @@ make itest-all     # admin → user の順で両方
   - v2 とはコードが大きく違うので、同じ問題が v2 にもあるかを確かめ、あれば別々に直す
   - タグを打つ前に、そのブランチの `.goreleaser.yaml` を `make_latest: false` と `skip_upload: true` にする。既定のままだと、GitHub の Latest と Scoop が v1 に戻る
   - `CHANGELOG.md` の項目は `master` にも載せる
-  - 需要が無さそうなら v1 の修正はやめる。やめるときはユーザーが決め、README の v1.9.5 の案内に「修正は終了」と書き、この項目を消す
+  - 修正を続けるのは、v2.0.0 の公開から長くて 1 年。需要が無さそうなら、ユーザーの判断でそれより早くやめる。やめるときは、README の v1.9.5 の案内に「修正は終了」と書き、この項目を消す
 - `.goreleaser.yaml` を変えたらマージ前に `goreleaser check` → `goreleaser release --snapshot --clean` でローカル検証する（CI と同じ v2 系を使う）
 - CI: `.github/workflows/ci.yml` が PR / master push で build + vet + test + integration テストのコンパイル検査を実行（Go は `go.mod` 準拠）。`make check` とほぼ同内容なのでローカルで通れば CI も通る
 
