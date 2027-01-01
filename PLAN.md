@@ -16,7 +16,8 @@ ssh-pushkey/
 ├── *_test.go            # ユニットテスト
 ├── integration_test.go  # 統合テスト（build tag: integration）
 ├── integration_fixture_test.go  # 統合テスト用の鍵ファイル退避・復元（ロック付き）
-└── docs/                # 検証記録（match-address-verification.md）、検証用仮想マシンの構築手順（windows11-vm-test-env.md）
+└── docs/                # 検証記録（match-address-verification.md）、検証用仮想マシンの構築手順（windows11-vm-test-env.md）、
+                         # 認証方式の設計レビュー（auth-design-review.md）
 ```
 
 ## 現在地
@@ -57,6 +58,15 @@ GitHub Actions の CI が PR / master push で `make check` 相当を実行す�
 - [x] 検証用仮想マシンで、`.ssh` が無い状態から両アカウントの統合テストが通ること（9 件ずつ全件 PASS）
 
 ## 次のフェーズ候補
+
+### 認証方式の見直し（2027-01-01 設計レビュー。採否は未定、未着手）
+
+公開鍵認証だけを許すサーバーへ鍵を追加できない問題の検討。全文と実測の記録は `docs/auth-design-review.md`。
+
+- 提案: 接続と認証を外部の `ssh` に任せ、1 回の接続で PowerShell スクリプトを一括送信する。採否の前に、
+  Windows の `ssh.exe` で対話入力が通るかの確認が要る。`VISION.md` の変更も伴うため承認が必要
+- 認証方式とは別に直せる不具合の疑い: 既定シェルが `cmd.exe` のサーバーでは、RSA 3072 以上の鍵の配置コマンドが
+  上限（8,191 文字）を超え、配置に失敗する見込み（コマンド長と上限は実測、sshd 経由の失敗は未再現）
 
 ### 配布チャネルの追加 — Scoop を採用（2026-08-12。WinGet から切替）（完了）
 
