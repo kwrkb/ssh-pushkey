@@ -374,10 +374,34 @@ Go の試作から `ssh.exe` を子プロセスとして起動した。標準入
 - `ssh` の起動から数えると、待ち時間の上限に人の入力時間も入る。手入力の 1 回は全体で 68.6 秒だった。
 - 失敗や中断を短時間に重ねると、sshd が接続元を一時的に拒否し、`Not allowed at this time` を返す。
 
+### macOS のクライアント（2027-01-02）
+
+配布した v2.0.0-rc.1 の darwin/arm64 バイナリを、macOS 26.6.2 標準の `ssh`（OpenSSH 10.3p1）で実行した。
+
+手元に一時的に立てた sshd に dry-run でつなぎ、入力は擬似端末から自動で行った。
+
+| 確かめたこと | 結果 |
+|---|---|
+| ホスト鍵の確認に yes、パスフレーズの入力 | 成功。リモートの PowerShell（`pwsh`）にスクリプトが届いた |
+| パスフレーズ入力中の Ctrl+C | 終了コード 130。`ssh` は残らない |
+| ホスト鍵の変更、接続の拒否 | `ssh` の案内が画面に出て、終了コード 1 |
+| 相手が Windows でない、`powershell` が無い | 何も変えずに、理由を表示して終了コード 1 |
+| ssh_config に `UseKeychain`、`RemoteCommand`、`SessionType none`、`StdinNull yes` がある場合 | 止まらずにスクリプトが動く |
+| 端末なしでパスフレーズが必要な場合 | 待ち続けず、すぐに失敗する |
+
+Windows の実機（`OpenSSH_for_Windows_10.4`）にも、鍵でログインして使い捨ての RSA 4096 の鍵を配置した。アカウントは管理者だが、
+`sshd_config` の `Match Group administrators` はコメントアウトされている。
+
+| 確かめたこと | 結果 |
+|---|---|
+| 配置先 | 設定どおり `%USERPROFILE%\.ssh\authorized_keys` を選んだ |
+| 配置した鍵だけでのログイン | 成功 |
+| 同じ鍵での再実行 | 登録済みと判定し、行は増えない |
+| `.ssh` と鍵ファイルの ACL | 配置の前後で同じ |
+
 ### 確かめていないこと
 
-- macOS のクライアント
-- 一括送信での実際の書き込みと `icacls`、`administrators_authorized_keys` 側への配置
+- macOS のクライアントでのパスワード入力と、`administrators_authorized_keys` 側への配置
 - 1Password と Windows agent の承認の回数、FIDO2
 - EOF を待つ方式が止まる理由（sshd と PowerShell のどちら側の挙動か）
 
