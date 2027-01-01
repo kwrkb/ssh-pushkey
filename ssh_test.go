@@ -27,10 +27,11 @@ const (
 
 // fakeSSH は、ssh の代わりに動くときのふるまい。
 type fakeSSH struct {
-	Output string // 標準出力に返す内容
-	Exit   int
-	Hang   bool   // 出力の後、終わらずに待ち続ける
-	Record string // 受け取った引数と標準入力を書くファイル
+	Output  string // 標準出力に返す内容
+	Exit    int
+	Hang    bool     // 出力の後、終わらずに待ち続ける
+	Record  string   // 受け取った引数と標準入力を書くファイル
+	Unknown []string // 知らない設定の名前。渡されたら、古い ssh と同じく 255 で終わる
 }
 
 type fakeSSHCall struct {
@@ -54,6 +55,11 @@ func runFakeSSH(spec string) {
 	if err := json.Unmarshal([]byte(spec), &f); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(99)
+	}
+	for _, name := range f.Unknown {
+		if strings.Contains(strings.Join(os.Args[1:], " "), name+"=") {
+			os.Exit(255)
+		}
 	}
 	stdin, _ := io.ReadAll(os.Stdin)
 	if f.Record != "" {
@@ -81,7 +87,7 @@ func fakeConn(t *testing.T, f fakeSSH) (*sshConn, func() fakeSSHCall) {
 	}
 	conn := &sshConn{
 		path:   exe,
-		args:   sshArgs(sshOptions{dest: "user@host"}, false, true),
+		args:   sshArgs(sshOptions{dest: "user@host"}, false, nil),
 		dest:   "user@host",
 		env:    append(os.Environ(), fakeSSHEnv+"="+string(spec)),
 		stderr: io.Discard,
@@ -243,7 +249,9 @@ func TestRunPowerShell_TimeoutStartsAfterLogin(t *testing.T) {
 }
 
 func TestSSHArgs(t *testing.T) {
-	join := func(o sshOptions, batch bool) string { return " " + strings.Join(sshArgs(o, batch, true), " ") + " " }
+	join := func(o sshOptions, batch bool) string {
+		return " " + strings.Join(sshArgs(o, batch, []string{"RemoteCommand=none"}), " ") + " "
+	}
 
 	plain := join(sshOptions{dest: "myserver"}, false)
 	if !strings.HasSuffix(plain, " -- myserver ") {
@@ -270,6 +278,43 @@ func TestSSHArgs(t *testing.T) {
 	}
 }
 
+// 古い ssh に、知らない設定を渡さないこと。渡すと、接続する前に失敗する。
+func TestSupportedOverrides_OldVersions(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	newer := []string{"SessionType", "StdinNull", "ForkAfterAuthentication"} // 8.7 以降
+	tests := []struct {
+		name    string
+		unknown []string
+		want    int // 付ける設定の数
+	}{
+		{"8.7 or later", nil, 4},
+		{"7.6 to 8.6", newer, 1},
+		{"older than 7.6", append([]string{"RemoteCommand"}, newer...), 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			spec, err := json.Marshal(fakeSSH{Unknown: tt.unknown})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv(fakeSSHEnv, string(spec))
+			got := supportedOverrides(exe)
+			if len(got) != tt.want {
+				t.Errorf("supportedOverrides = %q, want %d options", got, tt.want)
+			}
+			args := strings.Join(sshArgs(sshOptions{dest: "h", insecure: true}, true, got), " ")
+			for _, name := range tt.unknown {
+				if strings.Contains(args, name) {
+					t.Errorf("%s must not be passed to this version: %s", name, args)
+				}
+			}
+		})
+	}
+}
+
 // 利用者の ssh_config に何が書かれていても、スクリプトを送って結果を受け取れる設定になること。
 // 実際の ssh に設定を解釈させて（-G。接続はしない）確かめる。
 func TestSSHArgs_OverrideUserConfig(t *testing.T) {
@@ -277,7 +322,8 @@ func TestSSHArgs_OverrideUserConfig(t *testing.T) {
 	if err != nil {
 		t.Skip("no ssh on this machine")
 	}
-	if !supportsSessionOptions(path) {
+	overrides := supportedOverrides(path)
+	if !slices.Contains(overrides, "SessionType=default") {
 		t.Skip("this ssh is older than 8.7")
 	}
 	config := filepath.Join(t.TempDir(), "config")
@@ -301,7 +347,7 @@ Host tunnel
 	}
 	resolve := func(insecure bool) string {
 		t.Helper()
-		args := append([]string{"-G", "-F", config}, sshArgs(sshOptions{dest: "tunnel", insecure: insecure}, false, true)...)
+		args := append([]string{"-G", "-F", config}, sshArgs(sshOptions{dest: "tunnel", insecure: insecure}, false, overrides)...)
 		out, err := exec.Command(path, args...).CombinedOutput()
 		if err != nil {
 			t.Fatalf("ssh -G: %v\n%s", err, out)

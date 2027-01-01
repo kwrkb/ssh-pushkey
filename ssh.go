@@ -52,39 +52,52 @@ func newSSHConn(o sshOptions) (*sshConn, error) {
 	// Windows の ssh は、使えるコンソールが無いと、何も表示しないまま入力を待ち続ける。
 	// 他の OS では ssh 自身がエラーで終わる。
 	batch := runtime.GOOS == "windows" && !term.IsTerminal(int(os.Stdin.Fd()))
-	return &sshConn{path: path, args: sshArgs(o, batch, supportsSessionOptions(path)), dest: o.dest, batch: batch, stderr: os.Stderr}, nil
+	return &sshConn{path: path, args: sshArgs(o, batch, supportedOverrides(path)), dest: o.dest, batch: batch, stderr: os.Stderr}, nil
 }
 
-// sessionOptions は、コマンドの実行と標準入力を妨げる ssh_config の設定を打ち消す。トンネル専用の
-// 接続先に書かれることが多い。SessionType=none だとコマンドが実行されないまま止まり、
-// StdinNull=yes だとスクリプトが届かず、ForkAfterAuthentication=yes だと結果の前に ssh が終わる。
-var sessionOptions = []string{"-o", "SessionType=default", "-o", "StdinNull=no", "-o", "ForkAfterAuthentication=no"}
+// commandOverrides は、コマンドの実行と標準入力を妨げる ssh_config の設定を打ち消す。トンネル専用の
+// 接続先に書かれることが多い。追加された版ごとに分けてある。
+//
+//   - RemoteCommand があると、コマンドを渡す実行は拒否される。（OpenSSH 7.6 以降）
+//   - SessionType=none だとコマンドが実行されないまま止まり、StdinNull=yes だとスクリプトが届かず、
+//     ForkAfterAuthentication=yes だと結果の前に ssh が終わる。（OpenSSH 8.7 以降）
+var commandOverrides = [][]string{
+	{"RemoteCommand=none"},
+	{"SessionType=default", "StdinNull=no", "ForkAfterAuthentication=no"},
+}
 
-// supportsSessionOptions は、ssh が sessionOptions を知っているか（OpenSSH 8.7 以降）を返す。知らない版は
-// 未知の設定があると起動に失敗するので、付けてはいけない（その版では ssh_config にも書けない）。
+// supportedOverrides は、commandOverrides のうち ssh が知っているものを返す。知らない設定があると
+// ssh は起動に失敗するので、付けてはいけない（その版では ssh_config にも書けないので、打ち消す必要も無い）。
 // IgnoreUnknown を付けて渡す手は使えない。利用者の ssh_config の IgnoreUnknown を打ち消してしまう。
 // -G は設定を表示するだけで、接続はしない。
-func supportsSessionOptions(path string) bool {
-	args := append([]string{"-F", "none", "-G"}, sessionOptions...)
-	return exec.Command(path, append(args, "localhost")...).Run() == nil
+func supportedOverrides(path string) []string {
+	var supported []string
+	for _, group := range commandOverrides {
+		args := []string{"-F", "none", "-G"}
+		for _, v := range group {
+			args = append(args, "-o", v)
+		}
+		if exec.Command(path, append(args, "localhost")...).Run() == nil {
+			supported = append(supported, group...)
+		}
+	}
+	return supported
 }
 
 // sshArgs は接続先までの引数を組み立てる。ssh は同じ設定が複数あると最初の値を使うので、
 // 譲れない指定、利用者の -o、既定値の順に並べる。
-func sshArgs(o sshOptions, batch, withSessionOptions bool) []string {
+func sshArgs(o sshOptions, batch bool, overrides []string) []string {
 	args := []string{
 		"-T", // 端末を割り当てない（出力を解析するため）
 		"-a", // agent と X11 の転送はリモートで使わない
 		"-x",
-		// ssh_config に RemoteCommand があると、コマンドを渡す実行は拒否される。
-		"-o", "RemoteCommand=none",
 		// 転送の設定があると、ポートの競合で警告や失敗が起きる。
 		"-o", "ClearAllForwardings=yes",
 		// LocalCommand は標準入力と標準出力を共有するので、スクリプトを読んだり、出力に混ざったりする。
 		"-o", "PermitLocalCommand=no",
 	}
-	if withSessionOptions {
-		args = append(args, sessionOptions...)
+	for _, v := range overrides {
+		args = append(args, "-o", v)
 	}
 	if o.insecure {
 		// 接続の共有が設定されていると、ホスト鍵を検証していない接続が残り、後の普通の ssh が
