@@ -115,6 +115,23 @@ func dialKeyOnly(env testEnv, signer ssh.Signer) (*ssh.Client, error) {
 	return ssh.Dial("tcp", net.JoinHostPort(env.host, strconv.Itoa(env.port)), cfg)
 }
 
+// runCleanupPowerShell は後始末のスクリプトを実行する。テスト中に remoteCommandTimeout を超えると
+// 接続は閉じられているので、その場合は新しい接続で実行する。元の接続のまま実行すると後始末が失敗し、
+// テスト用の内容が鍵ファイルに残る。
+func runCleanupPowerShell(t *testing.T, client *ssh.Client, script string) (string, error) {
+	t.Helper()
+	if _, _, err := client.SendRequest("keepalive@openssh.com", true, nil); err != nil {
+		env := loadTestEnv(t)
+		fresh, err := dialSSH(env.user, env.host, env.port, env.password, true)
+		if err != nil {
+			return "", fmt.Errorf("reconnect for cleanup: %w", err)
+		}
+		defer fresh.Close()
+		client = fresh
+	}
+	return runRemotePowerShell(client, script)
+}
+
 // backupRemoteKeyFile はリモートの authorized_keys を排他付きで退避し、復元関数を返す。
 // 呼び出し側は defer client.Close() より後で defer restore() すること（LIFO で接続が先に閉じないように）。
 // 別の実行がロック中、または中断の跡（退避ファイルやロック）が残っている場合は何も変えずに t.Fatalf する。
@@ -142,7 +159,7 @@ func backupRemoteKeyFile(t *testing.T, client *ssh.Client, keyFileExpr string) (
 	}
 
 	return func() {
-		out, err := runRemotePowerShell(client, buildFixtureRestoreScript(keyFileExpr, id))
+		out, err := runCleanupPowerShell(t, client, buildFixtureRestoreScript(keyFileExpr, id))
 		if err != nil {
 			t.Errorf("failed to restore authorized_keys (manual cleanup may be required, backup id %s): %v", id, err)
 			return
@@ -224,6 +241,45 @@ func TestIntegration_RemoteExitStatus(t *testing.T) {
 				t.Errorf("script did not run\noutput:\n%s", out)
 			}
 		})
+	}
+}
+
+// TestIntegration_CleanupSurvivesClosedConnection は、テスト中に接続が閉じても鍵ファイルが元に
+// 戻ることを確かめる。
+func TestIntegration_CleanupSurvivesClosedConnection(t *testing.T) {
+	env := loadTestEnv(t)
+	dial := func() *ssh.Client {
+		c, err := dialSSH(env.user, env.host, env.port, env.password, true)
+		if err != nil {
+			t.Fatalf("SSH connection failed: %v", err)
+		}
+		return c
+	}
+
+	client := dial()
+	target := resolveExpectedTarget(t, client)
+	keyFileExpr := remoteKeyFileExpr(target.isAdmin)
+	hash := keyFileExpr + "\nif (Test-Path $keyFile) { Write-Output ('HASH:' + (Get-FileHash $keyFile).Hash) } else { Write-Output 'HASH:absent' }"
+	before, err := runRemotePowerShell(client, hash)
+	if err != nil {
+		t.Fatalf("read key file: %v", err)
+	}
+
+	restore := backupRemoteKeyFile(t, client, keyFileExpr)
+	if _, err := runRemotePowerShell(client, keyFileExpr+"\nAdd-Content $keyFile '# ssh-pushkey-itest'"); err != nil {
+		t.Errorf("modify key file: %v", err)
+	}
+	client.Close()
+	restore()
+
+	fresh := dial()
+	defer fresh.Close()
+	after, err := runRemotePowerShell(fresh, hash)
+	if err != nil {
+		t.Fatalf("read key file: %v", err)
+	}
+	if b, a := markerValue(before, "HASH:"), markerValue(after, "HASH:"); a != b || b == "(unknown)" {
+		t.Errorf("key file was not restored: before %s, after %s", b, a)
 	}
 }
 
@@ -421,7 +477,7 @@ func TestIntegration_ExistingFilesStayReadable(t *testing.T) {
 	// restore より先に走らせる（defer は LIFO）。ACE が消えていても持ち主は ACL を付け直せるので、
 	// 付け直してから消す。
 	defer func() {
-		out, err := runRemotePowerShell(client, sibling+
+		out, err := runCleanupPowerShell(t, client, sibling+
 			"if (Test-Path -LiteralPath $sibling) {\n"+
 			"  $sid = ([System.Security.Principal.WindowsIdentity]::GetCurrent()).User.Value\n"+
 			"  icacls $sibling /grant \"*${sid}:(F)\" | Out-Null\n"+
@@ -637,7 +693,7 @@ func TestIntegration_ReapplyACLOnExistingKey(t *testing.T) {
 		restore := pathExpr + "; $sid = ([System.Security.Principal.WindowsIdentity]::GetCurrent()).User.Value" +
 			fmt.Sprintf("; icacls $sshDir /inheritance:r /grant '*S-1-5-18:%[1]s' /grant '*S-1-5-32-544:%[1]s' /grant \"*${sid}:%[1]s\" | Out-Null", dirAce) +
 			"; icacls $keyFile /inheritance:r /grant '*S-1-5-18:(F)' /grant '*S-1-5-32-544:(F)' /grant \"*${sid}:(F)\" | Out-Null"
-		if _, rerr := runRemotePowerShell(client, restore); rerr != nil {
+		if _, rerr := runCleanupPowerShell(t, client, restore); rerr != nil {
 			t.Errorf("failed to restore ACL (manual cleanup may be required): %v", rerr)
 		}
 	}()

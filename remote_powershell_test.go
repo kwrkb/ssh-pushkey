@@ -24,6 +24,7 @@ type execRequest struct {
 type execReply struct {
 	output string
 	status uint32
+	hang   bool // 出力だけ返し、終了を知らせない
 }
 
 // startExecSSHServer は、n 回目の exec に replies[n] を返す SSH サーバーを立て、接続済みの
@@ -75,6 +76,9 @@ func startExecSSHServer(t *testing.T, replies ...execReply) (*ssh.Client, <-chan
 				reply := replies[0]
 				replies = replies[1:]
 				io.WriteString(ch, reply.output)
+				if reply.hang {
+					continue
+				}
 				ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{reply.status}))
 				ch.Close()
 			}
@@ -107,7 +111,7 @@ func TestRunRemotePowerShell_SendsScriptOverStdin(t *testing.T) {
 	commands := map[string]bool{}
 	for name, script := range scripts {
 		t.Run(name, func(t *testing.T) {
-			client, got := startExecSSHServer(t, execReply{"KEY_DEPLOYED:x\r\n", 0})
+			client, got := startExecSSHServer(t, execReply{output: "KEY_DEPLOYED:x\r\n"})
 			out, err := runRemotePowerShell(client, script)
 			if err != nil {
 				t.Fatalf("runRemotePowerShell: %v", err)
@@ -142,7 +146,7 @@ func TestRunRemotePowerShell_SendsScriptOverStdin(t *testing.T) {
 }
 
 func TestRunRemotePowerShell_ReportsFailureWithOutput(t *testing.T) {
-	client, _ := startExecSSHServer(t, execReply{"ACL_SET_FAILED_DIR|denied\r\n", 1})
+	client, _ := startExecSSHServer(t, execReply{output: "ACL_SET_FAILED_DIR|denied\r\n", status: 1})
 	out, err := runRemotePowerShell(client, "exit 1")
 	if err == nil {
 		t.Fatal("expected an error for a non-zero exit status")
@@ -160,10 +164,10 @@ func TestDeployKey_StopsWhenRemoteDoesNotRespond(t *testing.T) {
 	t.Cleanup(func() { remoteCommandTimeout = prev })
 
 	replies := []execReply{
-		{"True\r\n", 0},
-		{"192.0.2.10 50000 192.0.2.20 22\r\n", 0},
-		{"SSHD_T_FAILED\r\n", 0},
-		{"ADMIN_KEYS_ENABLED\r\n", 0},
+		{output: "True\r\n"},
+		{output: "192.0.2.10 50000 192.0.2.20 22\r\n"},
+		{output: "SSHD_T_FAILED\r\n"},
+		{output: "ADMIN_KEYS_ENABLED\r\n"},
 	}
 	stages := []string{"admin check", "SSH_CONNECTION", "sshd -T", "sshd_config", "deploy"}
 	for n, stage := range stages {
@@ -179,6 +183,38 @@ func TestDeployKey_StopsWhenRemoteDoesNotRespond(t *testing.T) {
 			}
 			if len(got) != n+1 {
 				t.Errorf("server received %d commands, want %d (nothing after the timeout)", len(got), n+1)
+			}
+		})
+	}
+}
+
+// 結果が届いた後にセッションだけが閉じない場合は、上限を超えても届いた結果に従うこと。
+func TestDeployKey_HonorsResultReceivedBeforeTimeout(t *testing.T) {
+	prev := remoteCommandTimeout
+	remoteCommandTimeout = 300 * time.Millisecond
+	t.Cleanup(func() { remoteCommandTimeout = prev })
+
+	tests := []struct {
+		name    string
+		output  string
+		dryRun  bool
+		wantErr string // 空なら成功
+	}{
+		{"deployed", "KEY_DEPLOYED:C:\\x\r\n", false, ""},
+		{"already exists", "KEY_ALREADY_EXISTS:C:\\x\r\n", false, ""},
+		{"dry-run", "DRY_RUN_TARGET:C:\\x\r\nDRY_RUN_DUP:False\r\n", true, ""},
+		{"dry-run cut short", "DRY_RUN_TARGET:C:\\x\r\n", true, errRemoteTimeout.Error()},
+		{"ACL failure", "ACL_SET_FAILED_DIR|denied\r\n", false, "denied"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			client, _ := startExecSSHServer(t, execReply{output: "False\r\n"}, execReply{output: tt.output, hang: true})
+			err := DeployKey(client, newTestPubKeyBlob(t)+" x@y", tt.dryRun)
+			if tt.wantErr == "" && err != nil {
+				t.Errorf("err = %v, want success", err)
+			}
+			if tt.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tt.wantErr)) {
+				t.Errorf("err = %v, want it to contain %q", err, tt.wantErr)
 			}
 		})
 	}

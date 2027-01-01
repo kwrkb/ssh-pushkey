@@ -14,7 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ### Fixed
 
 - Keys with a curly quote in the comment, such as `John’s laptop`, can now be deployed. They used to fail with a PowerShell parse error for the reason above.
-- The tool no longer waits forever when the remote PowerShell does not respond. Each remote step now has a 60-second limit. When it is exceeded, the tool closes the connection and stops with an error that says the state of the host is unknown. Running it again is safe: a key that is already there is not added twice.
+- The tool no longer waits forever when the remote PowerShell does not respond. Each remote step now has a 60-second limit. When it is exceeded, the tool closes the connection and stops with an error that says the state of the host is unknown, unless the result had already arrived. Running it again is safe: a key that is already there is not added twice.
 
 - RSA keys of 3072 bits or more can now be deployed to hosts whose OpenSSH default shell is `cmd.exe`, which is the Windows default. The deployment script, including the key, used to be passed on the command line, and with such a key it exceeded the 8,191-character limit of `cmd.exe`, so the tool stopped with `The command line is too long.` without changing anything on the host. The script is now sent over standard input, and the command line has a short fixed length whatever the key size. Ed25519, ECDSA and RSA 2048 keys, and hosts whose default shell is PowerShell, were not affected.
 

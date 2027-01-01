@@ -500,6 +500,13 @@ func DeployKey(client *ssh.Client, pubKey string, dryRun bool) error {
 	output, err := runRemotePowerShell(client, script)
 	result := strings.TrimSpace(output)
 
+	// 結果マーカーはスクリプトの最後に出すので、届いていれば処理は終わっている。その後に
+	// セッションが閉じず上限を超えただけなら、届いた結果に従う。
+	if errors.Is(err, errRemoteTimeout) &&
+		(hasMarkerLine(result, "KEY_DEPLOYED:") || hasMarkerLine(result, "KEY_ALREADY_EXISTS:") || hasMarkerLine(result, "DRY_RUN_DUP:")) {
+		err = nil
+	}
+
 	// exit 1 でエラーが返る場合もマーカーを優先チェック
 	switch {
 	case hasMarkerLine(result, "ACL_SET_FAILED_DIR"):

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"crypto/hmac"
 	"crypto/sha1"
 	"encoding/base64"
@@ -13,6 +14,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf16"
 
@@ -581,41 +583,55 @@ var remoteCommandTimeout = 60 * time.Second
 // 処理がどこまで進んだかは分からないので、呼び出し側は別の手段で続けずに中断すること。
 var errRemoteTimeout = errors.New("no response from the remote host; its state is unknown, so run ssh-pushkey again to finish (a key that is already there is not added twice)")
 
-// runRemoteCommand はコマンドを実行して出力を返す。remoteCommandTimeout を超えたら接続ごと閉じて
-// errRemoteTimeout を返す（以後、この client は使えない）。
+// syncBuffer は、書き込みの途中でも読み出せるバッファ。上限を超えたとき、まだ動いている
+// セッションからそれまでに届いた出力を取り出すために使う。
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// runRemoteCommand はコマンドを実行して出力（標準出力と標準エラー）を返す。remoteCommandTimeout を
+// 超えたら接続ごと閉じ、それまでに届いた出力と errRemoteTimeout を返す（以後、この client は使えない）。
 func runRemoteCommand(client *ssh.Client, command, stdin string) (string, error) {
-	type result struct {
-		output string
-		err    error
-	}
-	done := make(chan result, 1)
-	go func() {
-		output, err := runSession(client, command, stdin)
-		done <- result{output, err}
-	}()
+	var output syncBuffer
+	done := make(chan error, 1)
+	go func() { done <- runSession(client, command, stdin, &output) }()
 
 	timer := time.NewTimer(remoteCommandTimeout)
 	defer timer.Stop()
 	select {
-	case r := <-done:
-		return r.output, r.err
+	case err := <-done:
+		return output.String(), err
 	case <-timer.C:
 		client.Close()
-		return "", fmt.Errorf("timed out after %s: %w", remoteCommandTimeout, errRemoteTimeout)
+		return output.String(), fmt.Errorf("timed out after %s: %w", remoteCommandTimeout, errRemoteTimeout)
 	}
 }
 
-func runSession(client *ssh.Client, command, stdin string) (string, error) {
+func runSession(client *ssh.Client, command, stdin string, output *syncBuffer) error {
 	session, err := client.NewSession()
 	if err != nil {
-		return "", fmt.Errorf("failed to create session: %w", err)
+		return fmt.Errorf("failed to create session: %w", err)
 	}
 	defer session.Close()
 
 	session.Stdin = strings.NewReader(stdin)
-	output, err := session.CombinedOutput(command)
-	if err != nil {
-		return string(output), fmt.Errorf("command execution failed: %w\noutput: %s", err, output)
+	session.Stdout = output
+	session.Stderr = output
+	if err := session.Run(command); err != nil {
+		return fmt.Errorf("command execution failed: %w\noutput: %s", err, output.String())
 	}
-	return string(output), nil
+	return nil
 }
