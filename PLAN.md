@@ -10,8 +10,8 @@ Linux/macOS の `ssh-copy-id` が Windows OpenSSH 特有の仕様（BOM なし U
 
 ```
 ssh-pushkey/
-├── main.go              # CLI 引数パース、~/.ssh/config 解決、デフォルト鍵探索
-├── ssh.go               # SSH 接続・known_hosts 検証・リモートコマンド実行
+├── main.go              # CLI 引数パース、デフォルト鍵探索
+├── ssh.go               # ssh コマンドの起動、リモートでのスクリプト実行
 ├── deploy.go            # 鍵配置ロジック（Admin 判定、ACL、重複チェック）
 ├── *_test.go            # ユニットテスト
 ├── integration_test.go  # 統合テスト（build tag: integration）
@@ -81,7 +81,8 @@ GitHub Actions の CI が PR / master push で `make check` 相当を実行す�
 - [ ] v2.0.0-rc で、両アカウントの統合テストが `ssh` 経由で通ること
 - [ ] v2.0.0 リリース
 
-未決: コマンドラインの `DOMAIN\user@host` を `ssh` が受け付けない点の扱い、待ち時間の上限の数え方（起動から数えると人の入力時間も入る）。
+コマンドラインの `DOMAIN\user@host` は、そのまま渡し、拒否されたときだけ ssh_config での書き方を案内する（2027-01-02 決定。
+Windows の `ssh.exe` 9.5 と 10.4 は受け付け、Git 付属版と Linux の新しい版は拒否する）。
 
 ### 配布チャネルの追加 — Scoop を採用（2026-08-12。WinGet から切替）（完了）
 
@@ -116,5 +117,5 @@ tarball がある層）。
 
 ## リポジトリ
 
-- モジュールパス: `github.com/kwrkb/ssh-pushkey`
+- モジュールパス: `github.com/kwrkb/ssh-pushkey/v2`
 - デュアルリモート: `origin` = GitHub（プライマリ・canonical な配布元）、`gitlab` = GitLab（サブ）

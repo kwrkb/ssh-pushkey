@@ -4,22 +4,26 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"fmt"
+	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"golang.org/x/crypto/ssh"
 )
 
-func TestBuildDeployScript_Admin(t *testing.T) {
+func TestBuildDeployScript_Content(t *testing.T) {
 	pubKey := "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExample user@host"
-	script := buildDeployScript(pubKey, "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExample", true, false)
+	script := buildDeployScript(pubKey, "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExample", false)
 
 	checks := []struct {
 		name    string
 		contain string
 	}{
 		{"admin key path", `C:\ProgramData\ssh\administrators_authorized_keys`},
-		{"admin ssh dir", `C:\ProgramData\ssh`},
+		{"admin ssh dir", `$sshDir = 'C:\ProgramData\ssh'`},
+		{"user key path", `$keyFile = Join-Path $env:USERPROFILE '.ssh\authorized_keys'`},
+		{"user ssh dir", `$sshDir = Join-Path $env:USERPROFILE '.ssh'`},
 		{"public key present", pubKey},
 		{"BOM-less UTF8", "New-Object System.Text.UTF8Encoding $false"},
 		{"AppendAllText", "[System.IO.File]::AppendAllText"},
@@ -43,55 +47,12 @@ func TestBuildDeployScript_Admin(t *testing.T) {
 	}
 }
 
-func TestBuildDeployScript_NormalUser(t *testing.T) {
-	pubKey := "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExample user@host"
-	script := buildDeployScript(pubKey, "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExample", false, false)
-
-	checks := []struct {
-		name    string
-		contain string
-	}{
-		{"user key path", `.ssh\authorized_keys`},
-		{"user ssh dir", `.ssh`},
-		{"public key present", pubKey},
-		{"BOM-less UTF8", "New-Object System.Text.UTF8Encoding $false"},
-		{"icacls SYSTEM SID", "*S-1-5-18:(F)"},
-		{"icacls Administrators SID", "*S-1-5-32-544:(F)"},
-		{"icacls user SID", "*${userSid}:(F)"},
-		{"user SID lookup", "WindowsIdentity]::GetCurrent()).User.Value"},
-		{"duplicate check by blob", "-ceq $keyBlob"},
-		{"inheritance remove sshDir", "icacls $sshDir /inheritance:r"},
-		{"LASTEXITCODE check", "LASTEXITCODE"},
-	}
-
-	for _, c := range checks {
-		t.Run(c.name, func(t *testing.T) {
-			if !strings.Contains(script, c.contain) {
-				t.Errorf("script should contain %q\n\nscript:\n%s", c.contain, script)
-			}
-		})
-	}
-
-	// Admin専用のパスが含まれないことを確認
-	if strings.Contains(script, `C:\ProgramData\ssh\administrators_authorized_keys`) {
-		t.Error("normal user script should not contain admin key path")
-	}
-}
-
 func TestBuildDeployScript_AclValidation(t *testing.T) {
 	pubKey := "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExample user@host"
 
-	for _, isAdmin := range []bool{true, false} {
-		name := "normal"
-		if isAdmin {
-			name = "admin"
-		}
-		t.Run(name, func(t *testing.T) {
-			script := buildDeployScript(pubKey, "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExample", isAdmin, false)
-			if !strings.Contains(script, "ACL_SET_FAILED_DIR") || !strings.Contains(script, "ACL_SET_FAILED_FILE") {
-				t.Errorf("script should contain ACL_SET_FAILED_DIR and ACL_SET_FAILED_FILE markers\n\nscript:\n%s", script)
-			}
-		})
+	script := buildDeployScript(pubKey, "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExample", false)
+	if !strings.Contains(script, "ACL_SET_FAILED_DIR") || !strings.Contains(script, "ACL_SET_FAILED_FILE") {
+		t.Errorf("script should contain ACL_SET_FAILED_DIR and ACL_SET_FAILED_FILE markers\n\nscript:\n%s", script)
 	}
 }
 
@@ -99,48 +60,21 @@ func TestBuildDeployScript_AclValidation(t *testing.T) {
 // 空にならないようにする。管理者側の C:\ProgramData\ssh には付けない（管理者個人の ACE が
 // sshd_config など継承している中のファイルに広がるため）。鍵ファイルはファイルなので継承指定を付けない。
 func TestBuildDeployScript_DirAceInheritance(t *testing.T) {
-	pubKey := "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExample user@host"
-	blob := "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExample"
-
-	scriptLine := func(script, prefix string) string {
-		for _, line := range strings.Split(script, "\n") {
-			if strings.HasPrefix(line, prefix) {
-				return line
-			}
+	script := buildDeployScript("ssh-ed25519 AAAA user@host", "ssh-ed25519 AAAA", false)
+	for _, want := range []string{
+		"$dirAce = if ($isAdmin) { '(F)' } else { '(OI)(CI)(F)' }\n",
+		`$aclOut = & icacls $sshDir /inheritance:r /grant "*S-1-5-18:$dirAce" /grant "*S-1-5-32-544:$dirAce" /grant "*${userSid}:$dirAce" 2>&1`,
+		`$fileAclOut = & icacls $keyFile /inheritance:r /grant '*S-1-5-18:(F)' /grant '*S-1-5-32-544:(F)' /grant "*${userSid}:(F)" 2>&1`,
+	} {
+		if !strings.Contains(script, want) {
+			t.Errorf("script should contain %q\n\nscript:\n%s", want, script)
 		}
-		t.Fatalf("no line starts with %q\n\nscript:\n%s", prefix, script)
-		return ""
-	}
-
-	tests := []struct {
-		name        string
-		isAdmin     bool
-		wantInherit bool
-	}{
-		{"normal user dir inherits", false, true},
-		{"admin dir does not inherit", true, false},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			script := buildDeployScript(pubKey, blob, tt.isAdmin, false)
-			dirLine := scriptLine(script, "$aclOut = & icacls $sshDir /inheritance:r")
-			fileLine := scriptLine(script, "$fileAclOut = & icacls $keyFile /inheritance:r")
-
-			for _, ace := range []string{"'*S-1-5-18:(OI)(CI)(F)'", "'*S-1-5-32-544:(OI)(CI)(F)'", `"*${userSid}:(OI)(CI)(F)"`} {
-				if got := strings.Contains(dirLine, ace); got != tt.wantInherit {
-					t.Errorf("dir ACL contains %s = %v, want %v\nline: %s", ace, got, tt.wantInherit, dirLine)
-				}
-			}
-			if strings.Contains(fileLine, "(OI)") || strings.Contains(fileLine, "(CI)") {
-				t.Errorf("key file ACL must not carry inheritance flags\nline: %s", fileLine)
-			}
-		})
 	}
 }
 
 func TestBuildDeployScript_EscapesSingleQuotes(t *testing.T) {
 	pubKey := "ssh-ed25519 AAAAC3 it's a test"
-	script := buildDeployScript(pubKey, "ssh-ed25519 AAAAC3", false, false)
+	script := buildDeployScript(pubKey, "ssh-ed25519 AAAAC3", false)
 
 	if !strings.Contains(script, "it''s a test") {
 		t.Errorf("single quotes should be escaped with double single quotes\n\nscript:\n%s", script)
@@ -153,7 +87,7 @@ func TestBuildDeployScript_EscapesAllPowerShellSingleQuotes(t *testing.T) {
 	for _, q := range []string{"'", "\u2018", "\u2019", "\u201a", "\u201b"} {
 		t.Run(fmt.Sprintf("%U", []rune(q)[0]), func(t *testing.T) {
 			pubKey := "ssh-ed25519 AAAA x" + q + "; Write-Output INJECTED; " + q
-			script := buildDeployScript(pubKey, "ssh-ed25519 AAAA", false, false)
+			script := buildDeployScript(pubKey, "ssh-ed25519 AAAA", false)
 			want := "$pubKey = 'ssh-ed25519 AAAA x" + q + q + "; Write-Output INJECTED; " + q + q + "'\n"
 			if !strings.Contains(script, want) {
 				t.Errorf("quote %q must be doubled inside the single-quoted string", q)
@@ -163,7 +97,7 @@ func TestBuildDeployScript_EscapesAllPowerShellSingleQuotes(t *testing.T) {
 }
 
 func TestBuildDeployScript_ErrorActionPreference(t *testing.T) {
-	script := buildDeployScript("ssh-ed25519 AAAA test", "ssh-ed25519 AAAA", false, false)
+	script := buildDeployScript("ssh-ed25519 AAAA test", "ssh-ed25519 AAAA", false)
 
 	if !strings.Contains(script, "$ErrorActionPreference = 'Stop'") {
 		t.Error("script should set ErrorActionPreference to Stop")
@@ -171,7 +105,7 @@ func TestBuildDeployScript_ErrorActionPreference(t *testing.T) {
 }
 
 func TestBuildDeployScript_NoHardcodedPrincipalNames(t *testing.T) {
-	script := buildDeployScript("ssh-ed25519 AAAA test", "ssh-ed25519 AAAA", false, false)
+	script := buildDeployScript("ssh-ed25519 AAAA test", "ssh-ed25519 AAAA", false)
 
 	// 名前ベースのプリンシパルがicaclsコマンドに含まれないことを確認
 	// （SIDベースの *S-1-5-18 等を使用すべき）
@@ -191,7 +125,7 @@ func TestBuildDeployScript_NoHardcodedPrincipalNames(t *testing.T) {
 
 func TestBuildDeployScript_DryRun(t *testing.T) {
 	pubKey := "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExample user@host"
-	script := buildDeployScript(pubKey, "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExample", true, true)
+	script := buildDeployScript(pubKey, "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExample", true)
 
 	// dry-run で出力されるべきもの
 	for _, want := range []string{
@@ -224,41 +158,33 @@ func TestBuildDeployScript_DryRun(t *testing.T) {
 }
 
 func TestBuildDeployScript_NewlineGuardBeforeAppend(t *testing.T) {
-	for _, isAdmin := range []bool{true, false} {
-		name := "normal"
-		if isAdmin {
-			name = "admin"
-		}
-		t.Run(name, func(t *testing.T) {
-			script := buildDeployScript("ssh-ed25519 AAAA test", "ssh-ed25519 AAAA", isAdmin, false)
+	script := buildDeployScript("ssh-ed25519 AAAA test", "ssh-ed25519 AAAA", false)
 
-			// 末尾改行ガード（ReadAllBytes で最終バイトを検査）が追記より前にあること
-			guardIdx := strings.Index(script, "$existing = [System.IO.File]::ReadAllBytes($keyFile)")
-			appendIdx := strings.Index(script, "[System.IO.File]::AppendAllText")
-			if guardIdx < 0 {
-				t.Fatalf("script should contain trailing-newline guard\n\nscript:\n%s", script)
-			}
-			if appendIdx < 0 {
-				t.Fatalf("script should contain AppendAllText\n\nscript:\n%s", script)
-			}
-			if guardIdx > appendIdx {
-				t.Errorf("newline guard must precede AppendAllText\n\nscript:\n%s", script)
-			}
+	// 末尾改行ガード（ReadAllBytes で最終バイトを検査）が追記より前にあること
+	guardIdx := strings.Index(script, "$existing = [System.IO.File]::ReadAllBytes($keyFile)")
+	appendIdx := strings.Index(script, "[System.IO.File]::AppendAllText")
+	if guardIdx < 0 {
+		t.Fatalf("script should contain trailing-newline guard\n\nscript:\n%s", script)
+	}
+	if appendIdx < 0 {
+		t.Fatalf("script should contain AppendAllText\n\nscript:\n%s", script)
+	}
+	if guardIdx > appendIdx {
+		t.Errorf("newline guard must precede AppendAllText\n\nscript:\n%s", script)
+	}
 
-			// 補った改行 $nl を鍵本体の前に連結して追記すること
-			if !strings.Contains(script, "AppendAllText($keyFile, $nl + $pubKey + \"`n\"") {
-				t.Errorf("AppendAllText should prepend $nl to $pubKey\n\nscript:\n%s", script)
-			}
-			// 末尾バイトが LF(10) かを判定していること
-			if !strings.Contains(script, "$existing[$existing.Length - 1] -ne 10") {
-				t.Errorf("guard should compare the last byte against LF (10)\n\nscript:\n%s", script)
-			}
-		})
+	// 補った改行 $nl を鍵本体の前に連結して追記すること
+	if !strings.Contains(script, "AppendAllText($keyFile, $nl + $pubKey + \"`n\"") {
+		t.Errorf("AppendAllText should prepend $nl to $pubKey\n\nscript:\n%s", script)
+	}
+	// 末尾バイトが LF(10) かを判定していること
+	if !strings.Contains(script, "$existing[$existing.Length - 1] -ne 10") {
+		t.Errorf("guard should compare the last byte against LF (10)\n\nscript:\n%s", script)
 	}
 }
 
 func TestBuildDeployScript_NonDryRunWrites(t *testing.T) {
-	script := buildDeployScript("ssh-ed25519 AAAA test", "ssh-ed25519 AAAA", false, false)
+	script := buildDeployScript("ssh-ed25519 AAAA test", "ssh-ed25519 AAAA", false)
 	if !strings.Contains(script, "$dryRun = $false") {
 		t.Errorf("non-dry-run script should set $dryRun = $false\n\nscript:\n%s", script)
 	}
@@ -268,7 +194,7 @@ func TestBuildDeployScript_NonDryRunWrites(t *testing.T) {
 }
 
 func TestBuildDeployScript_AclErrorCapture(t *testing.T) {
-	script := buildDeployScript("ssh-ed25519 AAAA test", "ssh-ed25519 AAAA", false, false)
+	script := buildDeployScript("ssh-ed25519 AAAA test", "ssh-ed25519 AAAA", false)
 	// icacls の出力を 2>&1 で捕捉し、失敗マーカーへ実エラーを付加すること
 	for _, want := range []string{
 		"2>&1",
@@ -294,69 +220,53 @@ func TestBuildDeployScript_AclErrorCapture(t *testing.T) {
 // 鍵が既に存在しても ACL 設定まで進むこと。追記は $exists で囲んでスキップし、結果マーカーは
 // ACL 設定の後に出す。重複時に先に exit すると、前回 icacls が失敗した状態を再実行で修復できない。
 func TestBuildDeployScript_ExistingKeyStillAppliesACL(t *testing.T) {
-	for _, isAdmin := range []bool{true, false} {
-		name := "normal"
-		if isAdmin {
-			name = "admin"
-		}
-		t.Run(name, func(t *testing.T) {
-			script := buildDeployScript("ssh-ed25519 AAAA test", "ssh-ed25519 AAAA", isAdmin, false)
+	script := buildDeployScript("ssh-ed25519 AAAA test", "ssh-ed25519 AAAA", false)
 
-			// dry-run ブロック以降に exit 0 が無いこと（重複時の早期終了を戻さない）
-			dryRunEnd := strings.Index(script, "if ($dryRun) {")
-			if dryRunEnd < 0 {
-				t.Fatalf("dry-run block not found\n\nscript:\n%s", script)
-			}
-			afterDryRun := script[dryRunEnd:]
-			afterDryRun = afterDryRun[strings.Index(afterDryRun, "\n}\n")+3:]
-			if strings.Contains(afterDryRun, "exit 0") {
-				t.Errorf("script must not exit early after the dry-run block\n\nscript:\n%s", script)
-			}
+	// dry-run ブロック以降に exit 0 が無いこと（重複時の早期終了を戻さない）
+	dryRunEnd := strings.Index(script, "if ($dryRun) {")
+	if dryRunEnd < 0 {
+		t.Fatalf("dry-run block not found\n\nscript:\n%s", script)
+	}
+	afterDryRun := script[dryRunEnd:]
+	afterDryRun = afterDryRun[strings.Index(afterDryRun, "\n}\n")+3:]
+	if strings.Contains(afterDryRun, "exit 0") {
+		t.Errorf("script must not exit early after the dry-run block\n\nscript:\n%s", script)
+	}
 
-			guardIdx := strings.Index(script, "if (-not $exists) {")
-			appendIdx := strings.Index(script, "[System.IO.File]::AppendAllText")
-			fileAclIdx := strings.Index(script, "& icacls $keyFile")
-			existsMarkerIdx := strings.Index(script, `Write-Output "KEY_ALREADY_EXISTS:$keyFile"`)
-			if guardIdx < 0 || appendIdx < guardIdx {
-				t.Errorf("append must be guarded by if (-not $exists)\n\nscript:\n%s", script)
-			}
-			if fileAclIdx < 0 || existsMarkerIdx < fileAclIdx {
-				t.Errorf("KEY_ALREADY_EXISTS must be emitted only after the key file ACL is set\n\nscript:\n%s", script)
-			}
-		})
+	guardIdx := strings.Index(script, "if (-not $exists) {")
+	appendIdx := strings.Index(script, "[System.IO.File]::AppendAllText")
+	fileAclIdx := strings.Index(script, "& icacls $keyFile")
+	existsMarkerIdx := strings.Index(script, `Write-Output "KEY_ALREADY_EXISTS:$keyFile"`)
+	if guardIdx < 0 || appendIdx < guardIdx {
+		t.Errorf("append must be guarded by if (-not $exists)\n\nscript:\n%s", script)
+	}
+	if fileAclIdx < 0 || existsMarkerIdx < fileAclIdx {
+		t.Errorf("KEY_ALREADY_EXISTS must be emitted only after the key file ACL is set\n\nscript:\n%s", script)
 	}
 }
 
 // 通常実行でも実際の配置先パスを報告できるよう、結果マーカーに $keyFile を付けていること。
 // 非 Admin 時の配置先は $env:USERPROFILE 展開後にしか確定しないため、Go 側では組み立てられない。
 func TestBuildDeployScript_ResultMarkersCarryKeyFile(t *testing.T) {
-	for _, isAdmin := range []bool{true, false} {
-		name := "normal"
-		if isAdmin {
-			name = "admin"
+	script := buildDeployScript("ssh-ed25519 AAAA test", "ssh-ed25519 AAAA", false)
+
+	for _, want := range []string{
+		`Write-Output "KEY_ALREADY_EXISTS:$keyFile"`,
+		`Write-Output "KEY_DEPLOYED:$keyFile"`,
+	} {
+		if !strings.Contains(script, want) {
+			t.Errorf("script should contain %q\n\nscript:\n%s", want, script)
 		}
-		t.Run(name, func(t *testing.T) {
-			script := buildDeployScript("ssh-ed25519 AAAA test", "ssh-ed25519 AAAA", isAdmin, false)
+	}
 
-			for _, want := range []string{
-				`Write-Output "KEY_ALREADY_EXISTS:$keyFile"`,
-				`Write-Output "KEY_DEPLOYED:$keyFile"`,
-			} {
-				if !strings.Contains(script, want) {
-					t.Errorf("script should contain %q\n\nscript:\n%s", want, script)
-				}
-			}
-
-			// $keyFile を展開させるには二重引用符が必要。単一引用符のままだとリテラル出力になる。
-			for _, notWant := range []string{
-				"Write-Output 'KEY_ALREADY_EXISTS'",
-				"Write-Output 'KEY_DEPLOYED'",
-			} {
-				if strings.Contains(script, notWant) {
-					t.Errorf("script should not contain bare marker %q (path would be lost)\n\nscript:\n%s", notWant, script)
-				}
-			}
-		})
+	// $keyFile を展開させるには二重引用符が必要。単一引用符のままだとリテラル出力になる。
+	for _, notWant := range []string{
+		"Write-Output 'KEY_ALREADY_EXISTS'",
+		"Write-Output 'KEY_DEPLOYED'",
+	} {
+		if strings.Contains(script, notWant) {
+			t.Errorf("script should not contain bare marker %q (path would be lost)\n\nscript:\n%s", notWant, script)
+		}
 	}
 }
 
@@ -512,165 +422,128 @@ func TestExtractAclErrorDetail(t *testing.T) {
 	}
 }
 
-func TestEffectiveAdminKeysFromSshdT(t *testing.T) {
-	cases := []struct {
-		name    string
-		input   string
-		isAdmin bool
-		ok      bool
-	}{
-		{
-			name:    "admin keys enabled — multiple paths",
-			input:   "SSHD_T_OK\nport 22\nauthorizedkeysfile __PROGRAMDATA__/ssh/administrators_authorized_keys .ssh/authorized_keys\n",
-			isAdmin: true,
-			ok:      true,
-		},
-		{
-			name:    "user keys only",
-			input:   "SSHD_T_OK\nauthorizedkeysfile .ssh/authorized_keys\n",
-			isAdmin: false,
-			ok:      true,
-		},
-		{
-			name:    "no SSHD_T_OK marker",
-			input:   "SSHD_T_FAILED\n",
-			isAdmin: false,
-			ok:      false,
-		},
-		{
-			name:    "no authorizedkeysfile line",
-			input:   "SSHD_T_OK\nport 22\nprotocol 2\n",
-			isAdmin: false,
-			ok:      false,
-		},
-		{
-			name:    "case-insensitive key",
-			input:   "SSHD_T_OK\nAuthorizedKeysFile administrators_authorized_keys\n",
-			isAdmin: true,
-			ok:      true,
-		},
-		{
-			name:    "CRLF line endings",
-			input:   "SSHD_T_OK\r\nauthorizedkeysfile administrators_authorized_keys\r\n",
-			isAdmin: true,
-			ok:      true,
-		},
-		{
-			name:    "empty output",
-			input:   "",
-			isAdmin: false,
-			ok:      false,
-		},
-	}
-
-	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			gotAdmin, gotOk := effectiveAdminKeysFromSshdT(c.input)
-			if gotOk != c.ok {
-				t.Errorf("ok: got %v, want %v", gotOk, c.ok)
-			}
-			if gotAdmin != c.isAdmin {
-				t.Errorf("isAdmin: got %v, want %v", gotAdmin, c.isAdmin)
-			}
-		})
-	}
-}
-
-func TestLooksLikeNonWindows(t *testing.T) {
-	cases := []struct {
-		name   string
-		input  string
-		expect bool
-	}{
-		{"command not found", "bash: powershell: command not found", true},
-		{"not recognized as", "'powershell' is not recognized as an internal or external command", true},
-		{"powershell not found", "powershell: not found", true},
-		{"bash prefix", "bash: line 1: powershell: command not found", true},
-		{"sh prefix", "sh: powershell: not found", true},
-		{"fish shell", "fish: Unknown command: powershell", true},
-		{"env error", "env: 'powershell': No such file or directory", true},
-		{"platform not supported", "PlatformNotSupportedException: The Windows Identity and Principal types are not supported on this platform.", true},
-		{"normal windows output — True", "True", false},
-		{"empty output", "", false},
-		{"windows error message", "The system cannot find the file specified.", false},
-		// シェル名の判定は行頭一致。"ssh:" や "…finish:" は "sh:" を含むが非 Windows ではない。
-		{"ssh error is not a shell prefix", "ssh: handshake failed: host key verification failed", false},
-		{"word ending in sh followed by colon", "Publish:  failed to upload the artifact", false},
-		{"shell prefix mid-line is ignored", "Wrote log to C:\\tmp\\bash: notes.txt", false},
-		{"shell prefix on a later line", "#< CLIXML\nksh: powershell: cannot execute", true},
-		// 絶対パスで名乗るシェル。dash の "not found" は message 断片に一致しないため、
-		// basename 一致が無いと Windows 扱いのまま配置経路へ進んでしまう。
-		{"absolute path dash", "/bin/sh: 1: powershell: not found", true},
-		{"absolute path bash", "/usr/bin/bash: powershell: No such file", true},
-		{"absolute path non-shell binary", "/usr/bin/git: 'foo' is not a git command", false},
-		{"absolute path without colon", "/bin/sh is a shell", false},
-	}
-
-	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			got := looksLikeNonWindows(c.input)
-			if got != c.expect {
-				t.Errorf("looksLikeNonWindows(%q) = %v, want %v", c.input, got, c.expect)
-			}
-		})
-	}
-}
-
-func TestSshdMatchSpecSuffixFromOutput(t *testing.T) {
+// TestTargetFunctions は、配置先の判定のうち文字列の解釈を、実際の PowerShell で動かして確かめる。
+func TestTargetFunctions(t *testing.T) {
 	const fallback = "host=localhost,addr=127.0.0.1"
-	// 実機 Windows OpenSSH の runRemotePowerShell が返す CLIXML 混入出力（先頭の "#< CLIXML"
-	// ヘッダ＋末尾の <Objs> プログレス XML に SSH_CONNECTION 行が挟まれる）。
-	const clixmlContaminated = "#< CLIXML\r\n127.0.0.1 45576 127.0.0.1 22\r\n" +
-		`<Objs Version="1.1.0.1" xmlns="http://schemas.microsoft.com/powershell/2004/04">` +
-		`<Obj S="progress" RefId="0"><MS><PR N="Record"><AV>Preparing modules for first use.</AV>` +
-		`<T>Completed</T></PR></MS></Obj></Objs>`
-
-	cases := []struct {
-		name   string
-		input  string
-		expect string
+	const adminFile = "__PROGRAMDATA__/ssh/administrators_authorized_keys"
+	tests := []struct {
+		name, fn string
+		lines    []string
+		want     string
 	}{
-		{
-			name:   "IPv4 normal",
-			input:  "203.0.113.5 51234 198.51.100.2 22",
-			expect: "host=203.0.113.5,addr=203.0.113.5,laddr=198.51.100.2,lport=22",
-		},
-		{
-			name:   "IPv6",
-			input:  "::1 51234 ::1 22",
-			expect: "host=::1,addr=::1,laddr=::1,lport=22",
-		},
-		{
-			name:   "loopback IPv4",
-			input:  "127.0.0.1 5000 127.0.0.1 22",
-			expect: "host=127.0.0.1,addr=127.0.0.1,laddr=127.0.0.1,lport=22",
-		},
-		{
-			name:   "extra whitespace tolerated",
-			input:  "  203.0.113.5   51234   198.51.100.2   22  ",
-			expect: "host=203.0.113.5,addr=203.0.113.5,laddr=198.51.100.2,lport=22",
-		},
-		{
-			name:   "CLIXML-contaminated output → extracts the connection line",
-			input:  clixmlContaminated,
-			expect: "host=127.0.0.1,addr=127.0.0.1,laddr=127.0.0.1,lport=22",
-		},
-		{name: "empty → fallback", input: "", expect: fallback},
-		{name: "only CLIXML noise → fallback", input: "#< CLIXML\r\n<Objs Version=\"1.1.0.1\"></Objs>", expect: fallback},
-		{name: "too few fields → fallback", input: "203.0.113.5 51234 198.51.100.2", expect: fallback},
-		{name: "too many fields → fallback", input: "203.0.113.5 51234 198.51.100.2 22 extra", expect: fallback},
-		{name: "invalid client IP → fallback", input: "not-an-ip 51234 198.51.100.2 22", expect: fallback},
-		{name: "invalid server IP → fallback", input: "203.0.113.5 51234 nope 22", expect: fallback},
-		{name: "non-numeric port → fallback", input: "203.0.113.5 51234 198.51.100.2 ssh", expect: fallback},
-		{name: "port out of range → fallback", input: "203.0.113.5 51234 198.51.100.2 70000", expect: fallback},
-		{name: "port zero → fallback", input: "203.0.113.5 51234 198.51.100.2 0", expect: fallback},
+		{"IPv4", "Get-MatchSpec", []string{"203.0.113.5 51234 198.51.100.2 22"}, "host=203.0.113.5,addr=203.0.113.5,laddr=198.51.100.2,lport=22"},
+		{"IPv6", "Get-MatchSpec", []string{"2001:DB8::5 51234 ::1 2222"}, "host=2001:DB8::5,addr=2001:DB8::5,laddr=::1,lport=2222"},
+		{"extra whitespace", "Get-MatchSpec", []string{"  203.0.113.5   51234  198.51.100.2   22 "}, "host=203.0.113.5,addr=203.0.113.5,laddr=198.51.100.2,lport=22"},
+		{"empty", "Get-MatchSpec", []string{""}, fallback},
+		{"too few fields", "Get-MatchSpec", []string{"203.0.113.5 51234 198.51.100.2"}, fallback},
+		{"too many fields", "Get-MatchSpec", []string{"203.0.113.5 51234 198.51.100.2 22 extra"}, fallback},
+		{"invalid client IP", "Get-MatchSpec", []string{"not-an-ip 51234 198.51.100.2 22"}, fallback},
+		{"invalid server IP", "Get-MatchSpec", []string{"203.0.113.5 51234 nope 22"}, fallback},
+		{"number is not an IP", "Get-MatchSpec", []string{"1 51234 198.51.100.2 22"}, fallback},
+		{"extra criterion in address", "Get-MatchSpec", []string{"::1,user=x 51234 ::1 22"}, fallback},
+		{"zone", "Get-MatchSpec", []string{"fe80::1%12 51234 ::1 22"}, fallback},
+		{"non-numeric port", "Get-MatchSpec", []string{"203.0.113.5 51234 198.51.100.2 ssh"}, fallback},
+		{"port out of range", "Get-MatchSpec", []string{"203.0.113.5 51234 198.51.100.2 70000"}, fallback},
+		{"port zero", "Get-MatchSpec", []string{"203.0.113.5 51234 198.51.100.2 0"}, fallback},
+
+		{"admin file", "Get-SshdTTarget", []string{"port 22", "authorizedkeysfile " + adminFile + " .ssh/authorized_keys"}, "sshd-t-admin"},
+		{"user file", "Get-SshdTTarget", []string{"authorizedkeysfile .ssh/authorized_keys"}, "sshd-t-user"},
+		{"keyword case", "Get-SshdTTarget", []string{"AuthorizedKeysFile Administrators_Authorized_Keys"}, "sshd-t-admin"},
+		{"no such line", "Get-SshdTTarget", []string{"port 22", "authorizedkeyscommand none"}, ""},
+		{"no output", "Get-SshdTTarget", nil, ""},
+
+		{"admin block", "Get-ConfigTarget", []string{"Port 22", "", "Match Group administrators", "       AuthorizedKeysFile " + adminFile}, "config-admin"},
+		{"admin block with comment", "Get-ConfigTarget", []string{"match group Administrators # x", "authorizedkeysfile " + adminFile}, "config-admin"},
+		{"commented out", "Get-ConfigTarget", []string{"#Match Group administrators", "#       AuthorizedKeysFile " + adminFile}, "config-no-block"},
+		{"block without key file", "Get-ConfigTarget", []string{"Match Group administrators", "PasswordAuthentication no"}, "config-other-file"},
+		{"block with user file", "Get-ConfigTarget", []string{"Match Group administrators", "AuthorizedKeysFile .ssh/authorized_keys"}, "config-other-file"},
+		{"key file belongs to the next block", "Get-ConfigTarget", []string{"Match Group administrators", "Match User x", "AuthorizedKeysFile " + adminFile}, "config-other-file"},
+		{"other group only", "Get-ConfigTarget", []string{"Match Group staff", "AuthorizedKeysFile " + adminFile}, "config-no-block"},
+		{"empty file", "Get-ConfigTarget", nil, "config-no-block"},
 	}
 
-	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			got := sshdMatchSpecSuffixFromOutput(c.input)
-			if got != c.expect {
-				t.Errorf("sshdMatchSpecSuffixFromOutput(%q) = %q, want %q", c.input, got, c.expect)
+	// PowerShell の起動は遅いので、全件を 1 本のスクリプトで動かす。
+	var sb strings.Builder
+	sb.WriteString("$ErrorActionPreference = 'Stop'\n" + targetFunctions)
+	for i, tt := range tests {
+		quoted := make([]string, len(tt.lines))
+		for j, l := range tt.lines {
+			quoted[j] = "'" + escapePowerShellSingleQuoted(l) + "'"
+		}
+		arg := "@(" + strings.Join(quoted, ", ") + ")"
+		if tt.fn == "Get-MatchSpec" {
+			arg = quoted[0]
+		}
+		fmt.Fprintf(&sb, "Write-Output ('CASE%d:[' + (%s %s) + ']')\n", i, tt.fn, arg)
+	}
+	out, err := runLocalPowerShell(t, sb.String())
+	if err != nil {
+		t.Fatalf("PowerShell failed: %v\noutput:\n%s", err, out)
+	}
+	for i, tt := range tests {
+		t.Run(tt.fn+"/"+tt.name, func(t *testing.T) {
+			if got := markerValue(out, fmt.Sprintf("CASE%d:", i)); got != "["+tt.want+"]" {
+				t.Errorf("got %s, want [%s]", got, tt.want)
+			}
+		})
+	}
+}
+
+// targetDecision が返す理由には、すべて表示が用意されていること。
+func TestTargetReasons_CoverTheScript(t *testing.T) {
+	found := map[string]bool{}
+	for _, m := range regexp.MustCompile(`'((?:standard-user|admin-check|sshd-t|config)[a-z-]*)'`).FindAllStringSubmatch(targetFunctions+targetDecision, -1) {
+		found[m[1]] = true
+	}
+	for reason := range found {
+		if targetReasons[reason] == nil {
+			t.Errorf("no message for reason %q", reason)
+		}
+	}
+	for reason := range targetReasons {
+		if !found[reason] {
+			t.Errorf("the script never returns reason %q", reason)
+		}
+	}
+}
+
+func TestDeployKey_Results(t *testing.T) {
+	const target = "TARGET_REASON:standard-user\r\n"
+	tests := []struct {
+		name    string
+		ssh     fakeSSH
+		dryRun  bool
+		wantErr string // 空なら成功
+	}{
+		{"deployed", fakeSSH{Output: target + "KEY_DEPLOYED:C:\\x\r\n"}, false, ""},
+		{"deployed after CLIXML noise", fakeSSH{Output: "#< CLIXML\r\n<Objs Version=\"1.1.0.1\"></Objs>\r\n" + target + "KEY_DEPLOYED:C:\\x\r\n"}, false, ""},
+		{"already exists", fakeSSH{Output: target + "KEY_ALREADY_EXISTS:C:\\x\r\n"}, false, ""},
+		{"dry-run", fakeSSH{Output: target + "DRY_RUN_TARGET:C:\\x\r\nDRY_RUN_DUP:False\r\n"}, true, ""},
+		{"directory ACL failure", fakeSSH{Output: target + "ACL_SET_FAILED_DIR|denied\r\n", Exit: 1}, false, "directory ACL: denied"},
+		{"file ACL failure", fakeSSH{Output: target + "ACL_SET_FAILED_FILE|denied\r\n", Exit: 1}, false, "key file ACL: denied"},
+		{"script error", fakeSSH{Output: target, Exit: 1}, false, "remote script failed"},
+		{"not windows", fakeSSH{Output: "NOT_WINDOWS\n", Exit: 1}, false, errNoRemotePowerShell.Error()},
+		// 終了コードが 0 でも、結果が届いていなければ成功にしない。
+		{"no result", fakeSSH{Output: target}, false, "unexpected output"},
+		{"no target", fakeSSH{Output: "KEY_DEPLOYED:C:\\x\r\n"}, false, "unexpected output"},
+		// 上限を超えても、結果が届いていればそれに従う。
+		{"deployed, then no exit", fakeSSH{Output: target + "KEY_DEPLOYED:C:\\x\r\n", Hang: true}, false, ""},
+		{"already exists, then no exit", fakeSSH{Output: target + "KEY_ALREADY_EXISTS:C:\\x\r\n", Hang: true}, false, ""},
+		{"dry-run, then no exit", fakeSSH{Output: target + "DRY_RUN_TARGET:C:\\x\r\nDRY_RUN_DUP:False\r\n", Hang: true}, true, ""},
+		{"dry-run cut short", fakeSSH{Output: target + "DRY_RUN_TARGET:C:\\x\r\n", Hang: true}, true, errRemoteTimeout.Error()},
+		{"no response", fakeSSH{Hang: true}, false, errRemoteTimeout.Error()},
+	}
+	setRemoteTimeout(t, 300*time.Millisecond)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tt.ssh.Output = loginLine + tt.ssh.Output
+			conn, _ := fakeConn(t, tt.ssh)
+			err := DeployKey(conn, newTestPubKeyBlob(t)+" x@y", tt.dryRun)
+			if tt.wantErr == "" && err != nil {
+				t.Errorf("err = %v, want success", err)
+			}
+			if tt.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tt.wantErr)) {
+				t.Errorf("err = %v, want it to contain %q", err, tt.wantErr)
 			}
 		})
 	}
@@ -763,7 +636,7 @@ func TestAuthorizedKeysDuplicateCheck(t *testing.T) {
 // 以前の「全トークンをスライドして比較」に戻ると AUD-001 が再発する。
 func TestBuildDeployScript_DuplicateCheckParsesKeyPosition(t *testing.T) {
 	for _, dryRun := range []bool{false, true} {
-		script := buildDeployScript("ssh-ed25519 AAAA user@host", "ssh-ed25519 AAAA", false, dryRun)
+		script := buildDeployScript("ssh-ed25519 AAAA user@host", "ssh-ed25519 AAAA", dryRun)
 		for _, want := range []string{
 			"if ($parts.Count -ge 2 -and ($parts[0] + ' ' + $parts[1]) -ceq $keyBlob) { $exists = $true; break }",
 			"if (-not $quoted -and ($c -eq [char]32 -or $c -eq [char]9)) { break }",

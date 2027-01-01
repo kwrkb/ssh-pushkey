@@ -4,7 +4,7 @@
 
 An `ssh-copy-id` alternative for Windows OpenSSH servers.
 
-Connects via password authentication and automatically deploys your public key. Handles all Windows-specific pitfalls (BOM, Admin branching, ACL). Sets proper ACL on both the `.ssh` directory and key file using well-known SIDs for cross-locale compatibility.
+Logs in with your own `ssh` command and automatically deploys your public key. Any login that works with `ssh` works here: existing keys, ssh-agent, passwords, `ProxyJump`. Handles all Windows-specific pitfalls (BOM, Admin branching, ACL). Sets proper ACL on both the `.ssh` directory and key file using well-known SIDs for cross-locale compatibility.
 
 ## Demo
 
@@ -24,10 +24,14 @@ On any platform, download an archive from **[GitHub Releases](https://github.com
 Or install from source (requires Go 1.27.5 or later):
 
 ```bash
-go install github.com/kwrkb/ssh-pushkey@latest
+go install github.com/kwrkb/ssh-pushkey/v2@latest
 ```
 
 [GitLab Releases](https://gitlab.com/kwrkb/ssh-pushkey/-/releases) is a mirror. It publishes the same set of platform builds, but as bare binaries with no checksums file — prefer GitHub unless you specifically need the GitLab mirror.
+
+### Requirements
+
+ssh-pushkey v2 runs the OpenSSH client (`ssh`), so it must be on your `PATH`. Linux and macOS have it, and Windows 10/11 offers it under **Settings > System > Optional features > OpenSSH Client**. If you cannot install it, use [v1.9.5](https://github.com/kwrkb/ssh-pushkey/releases/tag/v1.9.5), which has its own SSH client but supports password authentication only.
 
 ## Usage
 
@@ -35,25 +39,21 @@ go install github.com/kwrkb/ssh-pushkey@latest
 ssh-pushkey user@host
 ```
 
-Enter your password and the rest is fully automated.
+Log in as you do with `ssh`, and the rest is fully automated. You log in only once.
 
 ### SSH config (`~/.ssh/config`)
 
-The `<host>` argument may be a `Host` alias from `~/.ssh/config`. `HostName`,
-`User` and `Port` are resolved from the matching block:
+`ssh` reads your configuration, so `Host` aliases, `User`, `Port`, `IdentityFile`, `ProxyJump` and `Match` all apply:
 
 ```bash
-ssh-pushkey myserver        # resolves User/HostName/Port from ~/.ssh/config
+ssh-pushkey myserver        # Host alias from ~/.ssh/config
 ```
 
-Precedence is **CLI > ssh_config > built-in default**: an explicit `user@` or
-`-p` always wins over the config. `known_hosts` is keyed on the resolved
-`HostName` (OpenSSH default behavior).
+`-i` is the **public key to deploy**, not the key to log in with. Choose the latter in `~/.ssh/config` or with `-o IdentityFile=<path>`.
 
-Not honored: `ProxyJump`, `HostKeyAlias`, `Match`, and `IdentityFile`. Note that
-`-i` is the **public key to deploy**, which is unrelated to `IdentityFile`
-(ssh-pushkey authenticates with a password). A missing or unparseable config is
-ignored gracefully.
+Settings that would get in the way, such as port forwardings, `RemoteCommand`, `LocalCommand` and `SessionType none`, are turned off for the deployment.
+
+Some versions of `ssh` reject a Windows domain account on the command line (`DOMAIN\user@host`). Put it in the configuration instead, as `User DOMAIN\user` under a `Host` alias.
 
 ### Default key discovery
 
@@ -70,7 +70,8 @@ Supported key types include `ed25519`, `rsa`, `ecdsa`, and FIDO/U2F (`sk-ssh-ed2
 | Flag | Default | Description |
 |------|---------|-------------|
 | `-i` | *(auto-discover)* | Path to the public key file |
-| `-p` | `22` | SSH port number (or `Port` from `~/.ssh/config`) |
+| `-p` | *(decided by `ssh`)* | SSH port number |
+| `-o` | - | Option passed to `ssh` as is, for example `-o IdentityFile=~/.ssh/old`. Repeatable |
 | `-n`, `--dry-run` | `false` | Preview the deployment target without writing the key |
 | `--insecure` | `false` | Skip host key verification (not recommended) |
 | `--help` | - | Show help |
@@ -78,7 +79,7 @@ Supported key types include `ed25519`, `rsa`, `ecdsa`, and FIDO/U2F (`sk-ssh-ed2
 
 `--dry-run` reports which file the key *would* go to and whether it is already
 present, without writing anything or touching ACLs (like `ssh-copy-id -n`). It
-still connects and prompts for the password, because the target is resolved on
+still logs in, because the target is resolved on
 the remote host. On a real run the destination path is printed too, so you can
 confirm after the fact which file was written.
 
@@ -93,13 +94,16 @@ ssh-pushkey -i ~/.ssh/id_rsa.pub -p 2222 user@server
 
 # Use a ~/.ssh/config Host alias
 ssh-pushkey myserver
+
+# Add a new key, logging in with an existing one
+ssh-pushkey -i ~/.ssh/new.pub -o IdentityFile=~/.ssh/old -o IdentitiesOnly=yes user@server
 ```
 
 ## What it does
 
-1. Connects via SSH with password authentication
+1. Logs in with your `ssh` command
 2. Detects whether the user is in the Administrators group
-3. Checks if `administrators_authorized_keys` is enabled in `sshd_config`
+3. Checks whether sshd uses `administrators_authorized_keys` for this connection
 4. Writes the public key in BOM-less UTF-8 to the appropriate file
 5. Sets ACL on both the `.ssh` directory and key file via `icacls` using well-known SIDs (`SYSTEM`, `Administrators`, current user)
 
@@ -112,11 +116,9 @@ ssh-pushkey myserver
 
 ### Host key verification
 
-By default, ssh-pushkey verifies the remote host's key against `~/.ssh/known_hosts`, the same as OpenSSH. On first connection to an unknown host, you'll be prompted to verify the fingerprint (Trust on First Use). Accepted keys are automatically added to your `known_hosts` file.
+`ssh` verifies the host key against your `known_hosts`, and asks you to confirm the fingerprint of an unknown host.
 
-If the host key has changed since a previous connection, you'll be prompted to confirm the update. This handles legitimate key rotations while still alerting you to potential MITM attacks.
-
-Hashed `known_hosts` entries (`HashKnownHosts yes`) are fully supported — both matching and writing preserve the hashed format.
+If the host key has changed since the last connection, `ssh` refuses to connect. When you know the change is legitimate, remove the old key with `ssh-keygen -R <host>` and run ssh-pushkey again.
 
 Use `--insecure` to skip host key verification. **This is not recommended** as it makes the connection vulnerable to man-in-the-middle attacks, potentially exposing your password.
 

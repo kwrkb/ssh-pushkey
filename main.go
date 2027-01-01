@@ -1,18 +1,17 @@
 package main
 
 import (
+	"errors"
 	"flag"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"runtime/debug"
-	"strconv"
 	"strings"
 
-	"github.com/kevinburke/ssh_config"
 	"golang.org/x/crypto/ssh"
-	"golang.org/x/term"
 )
 
 var version = "dev"
@@ -21,13 +20,13 @@ const usageText = `ssh-pushkey - deploy an SSH public key to a Windows OpenSSH s
 
 Usage: ssh-pushkey [options] <[user@]host>
 
-Prompts for the password, then deploys the key handling Windows specifics
+Logs in with your ssh command, then deploys the key handling Windows specifics
 automatically (BOM-less UTF-8, Administrators branching, icacls ACL).
 
-A <host> may be a Host alias from ~/.ssh/config; HostName, User and Port are
-resolved from it (CLI flags and an explicit user@ take precedence). ProxyJump,
-IdentityFile and Match are not honored. Note: -i is the public key to DEPLOY,
-not an SSH identity — it is unrelated to ssh_config IdentityFile.
+Login works the way it does when you run ssh yourself: ~/.ssh/config, keys,
+ssh-agent, passwords, ProxyJump and known_hosts all apply. Note: -i is the
+public key to DEPLOY, not the key to log in with. To choose that one, use
+-o IdentityFile=<path>.
 
 Arguments:
   <[user@]host>          target Windows SSH server or ~/.ssh/config Host alias
@@ -36,9 +35,11 @@ Arguments:
 Options:
   -i <path>              public key file to deploy (default: first key from ssh-agent,
                          then newest ~/.ssh/id_*.pub)
-  -p <port>              SSH port number (default: 22, or Port from ~/.ssh/config)
+  -p <port>              SSH port number (default: decided by ssh)
+  -o <option>            option passed to ssh as is, e.g. -o IdentityFile=~/.ssh/old
+                         (repeatable)
   -n, --dry-run          preview the deployment target without writing the key
-                         (still connects and prompts for the password)
+                         (still logs in)
   --insecure             skip host key verification (vulnerable to MITM)
   --help                 print this help
   --version              print version
@@ -46,7 +47,9 @@ Options:
 Examples:
   ssh-pushkey admin@192.168.1.10                       # auto-discover key and deploy
   ssh-pushkey -i ~/.ssh/id_rsa.pub -p 2222 user@host   # explicit key and port
-  ssh-pushkey myserver                                 # resolve User/HostName/Port from ~/.ssh/config
+  ssh-pushkey myserver                                 # Host alias from ~/.ssh/config
+  ssh-pushkey -i new.pub -o IdentityFile=~/.ssh/old -o IdentitiesOnly=yes user@host
+                                                       # log in with an existing key
 `
 
 func init() {
@@ -62,6 +65,8 @@ func main() {
 	keyPath := flag.String("i", "", "public key file to deploy")
 	port := flag.Int("p", 22, "SSH port number")
 	insecure := flag.Bool("insecure", false, "skip host key verification (vulnerable to MITM)")
+	var options optionList
+	flag.Var(&options, "o", "ssh option, passed to ssh as is (repeatable)")
 	dryRun := flag.Bool("dry-run", false, "preview deployment without writing")
 	flag.BoolVar(dryRun, "n", false, "preview deployment without writing")
 	showVersion := flag.Bool("version", false, "print version")
@@ -87,17 +92,20 @@ func main() {
 		os.Exit(1)
 	}
 
-	// -p が明示指定されたかを判定（CLI > ssh_config > 既定 の優先順位に使う）
-	portExplicit := false
-	flag.Visit(func(f *flag.Flag) {
-		if f.Name == "p" {
-			portExplicit = true
-		}
-	})
-
-	user, host, resolvedPort, err := resolveConnection(loadUserSSHConfig(), flag.Arg(0), *port, portExplicit)
+	dest, err := parseDestination(flag.Arg(0))
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+		os.Exit(1)
+	}
+	// -p は明示されたときだけ ssh に渡し、それ以外は ssh_config に任せる。
+	sshPort := 0
+	flag.Visit(func(f *flag.Flag) {
+		if f.Name == "p" {
+			sshPort = *port
+		}
+	})
+	if *port < 1 || *port > 65535 {
+		fmt.Fprintf(os.Stderr, "Error: invalid port: %d\n", *port)
 		os.Exit(1)
 	}
 
@@ -109,23 +117,38 @@ func main() {
 
 	fmt.Printf("=> Public key loaded: %s\n", keySource)
 
-	fmt.Printf("=> Connecting to %s@%s...\n", user, sshAddr(host, resolvedPort))
-	password, err := promptPassword(fmt.Sprintf("%s@%s's password: ", user, host))
+	conn, err := newSSHConn(sshOptions{dest: dest, port: sshPort, options: options, insecure: *insecure})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 		os.Exit(1)
 	}
-
-	client, err := dialSSH(user, host, resolvedPort, password, *insecure)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error: SSH connection failed: %v\n", err)
-		os.Exit(1)
+	conn.onLogin = func() {
+		fmt.Println("=> Logged in")
+		if *dryRun {
+			fmt.Println("=> [DRY-RUN] Previewing deployment (no changes will be made)...")
+		} else {
+			fmt.Println("=> Deploying public key...")
+		}
 	}
-	defer client.Close()
-	fmt.Println("=> SSH connection established")
 
-	if err := DeployKey(client, pubKey, *dryRun); err != nil {
+	if *insecure {
+		fmt.Println("=> WARNING: Host key verification is disabled. This is vulnerable to MITM attacks.")
+	}
+	fmt.Printf("=> Connecting to %s with ssh...\n", dest)
+	if runtime.GOOS == "windows" {
+		// Windows の ssh は、標準入力が端末でないと、入力した文字を表示しない。
+		fmt.Println("=> Note: your answers to ssh prompts (such as yes) may not be shown, but they are read")
+	}
+
+	if err := DeployKey(conn, pubKey, *dryRun); err != nil {
+		if errors.Is(err, errInterrupted) {
+			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+			os.Exit(130)
+		}
 		fmt.Fprintf(os.Stderr, "Error: key deployment failed: %v\n", err)
+		if hint := loginHint(err, conn); hint != "" {
+			fmt.Fprintln(os.Stderr, hint)
+		}
 		os.Exit(1)
 	}
 
@@ -134,6 +157,33 @@ func main() {
 	} else {
 		fmt.Println("=> Key deployment completed!")
 	}
+}
+
+// optionList は繰り返し指定できる -o の値を、順番どおりにためる。
+type optionList []string
+
+func (l *optionList) String() string { return strings.Join(*l, " ") }
+
+func (l *optionList) Set(v string) error {
+	*l = append(*l, v)
+	return nil
+}
+
+// loginHint は、ログインの失敗のうち ssh の案内だけでは直し方が分かりにくいものに、手がかりを返す。
+func loginHint(err error, conn *sshConn) string {
+	if !errors.Is(err, errSSHFailed) {
+		return ""
+	}
+	if conn.batch {
+		return "Hint: standard input is not a terminal, so ssh was not allowed to ask for a password or a host key confirmation. " +
+			"Run ssh-pushkey directly in Windows Terminal, PowerShell or cmd"
+	}
+	user, _, _ := strings.Cut(conn.dest, "@")
+	if user != conn.dest && strings.Contains(user, `\`) {
+		return fmt.Sprintf("Hint: some versions of ssh reject DOMAIN\\user on the command line. "+
+			"Put it in ~/.ssh/config instead (Host <alias>, HostName <host>, User %s) and run: ssh-pushkey <alias>", user)
+	}
+	return ""
 }
 
 // resolveKey returns the public key content and a human-readable source.
@@ -259,92 +309,6 @@ func findNewestPubKeyIn(sshDir string) (string, error) {
 	return newest, nil
 }
 
-// sshConfigGetter resolves an ssh_config keyword for a host alias.
-// It returns "" with a nil error when the keyword is not set.
-type sshConfigGetter func(alias, key string) (string, error)
-
-// loadUserSSHConfig returns a getter backed by ~/.ssh/config.
-// A missing file yields a getter that resolves nothing; a parse error is
-// reported to stderr and likewise resolves nothing (graceful degradation —
-// the connection still works without the alias). Only HostName/User/Port are
-// ever consulted (see resolveConnection). IdentityFile is intentionally NOT
-// read: the -i flag is the public key to DEPLOY, not an SSH auth identity, and
-// this tool authenticates with a password.
-func loadUserSSHConfig() sshConfigGetter {
-	empty := func(string, string) (string, error) { return "", nil }
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return empty
-	}
-	f, err := os.Open(filepath.Join(home, ".ssh", "config"))
-	if err != nil {
-		return empty
-	}
-	defer f.Close()
-	cfg, err := ssh_config.Decode(f)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "Warning: ignoring ~/.ssh/config (%v)\n", err)
-		return empty
-	}
-	return cfg.Get
-}
-
-// resolveConnection determines the effective user/host/port from the CLI target,
-// the -p flag, and ~/.ssh/config. Precedence per field:
-// explicit CLI (user@, -p) > ssh_config > built-in default.
-// Only HostName/User/Port are honored; ProxyJump/IdentityFile/HostKeyAlias/Match
-// are unsupported. known_hosts is keyed on the resolved HostName (OpenSSH default).
-func resolveConnection(get sshConfigGetter, rawTarget string, cliPort int, portExplicit bool) (user, host string, port int, err error) {
-	user, alias := splitUserHost(rawTarget)
-	if alias == "" {
-		return "", "", 0, fmt.Errorf("invalid target: %q (expected [user@]host)", rawTarget)
-	}
-
-	// HostName: use the configured value as the connect address, else the alias.
-	host = alias
-	if hn, _ := get(alias, "HostName"); hn != "" {
-		host = hn
-	}
-	// IPv6 リテラルの括弧（user@[::1]）は外す。接続先は sshAddr が括弧を付け直すため、
-	// 残すと "[[::1]]:22" になる。ssh_config の Host 照合は入力どおりの alias で行う。
-	if len(host) > 2 && host[0] == '[' && host[len(host)-1] == ']' {
-		host = host[1 : len(host)-1]
-	}
-
-	// User: explicit user@ wins; otherwise ssh_config User; otherwise error.
-	if user == "" {
-		if cu, _ := get(alias, "User"); cu != "" {
-			user = cu
-		}
-	}
-	if user == "" {
-		return "", "", 0, fmt.Errorf("no user for %q (use user@host or set 'User' in ~/.ssh/config)", alias)
-	}
-
-	// Port: explicit -p wins; otherwise ssh_config Port; otherwise default 22.
-	port = cliPort
-	if !portExplicit {
-		if cp, _ := get(alias, "Port"); cp != "" {
-			if p, perr := strconv.Atoi(cp); perr == nil && p > 0 {
-				port = p
-			}
-		}
-	}
-	if port <= 0 {
-		port = 22
-	}
-	return user, host, port, nil
-}
-
-// splitUserHost splits "user@host" on the first "@". With no "@", user is empty
-// and the whole string is the host (alias). An empty host is rejected by the caller.
-func splitUserHost(target string) (user, host string) {
-	if i := strings.IndexByte(target, '@'); i >= 0 {
-		return target[:i], target[i+1:]
-	}
-	return "", target
-}
-
 func readPubKey(path string) (string, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -369,14 +333,4 @@ func readPubKey(path string) (string, error) {
 		return "", fmt.Errorf("%s: %w", path, err)
 	}
 	return key, nil
-}
-
-func promptPassword(prompt string) (string, error) {
-	fmt.Print(prompt)
-	password, err := term.ReadPassword(int(os.Stdin.Fd()))
-	fmt.Println()
-	if err != nil {
-		return "", fmt.Errorf("failed to read password: %w", err)
-	}
-	return string(password), nil
 }

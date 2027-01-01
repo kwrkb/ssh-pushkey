@@ -6,10 +6,10 @@ Windows OpenSSH サーバーへ SSH 公開鍵を配置する CLI ツール（`ss
 
 ## ファイル構成
 
-- `main.go` — CLI エントリポイント（引数パース、`~/.ssh/config` 解決、パスワード入力）
-- `ssh.go` — SSH 接続・known_hosts 検証・リモートコマンド実行（起動部は EncodedCommand、本体は標準入力）
+- `main.go` — CLI エントリポイント（引数パース、配置する鍵の選択）
+- `ssh.go` — `ssh` コマンドの起動とリモートでのスクリプト実行（起動部は EncodedCommand、本体は標準入力）。認証・known_hosts・ssh_config の解釈は持たない
 - `deploy.go` — 鍵配置ロジック（Admin 判定、スクリプト生成、ACL 設定）
-- `*_test.go` — ユニットテスト（`main_test.go` / `ssh_test.go` / `deploy_test.go` / `hostkey_verification_test.go` / `remote_powershell_test.go`）
+- `*_test.go` — ユニットテスト（`main_test.go` / `ssh_test.go` / `deploy_test.go`）。`ssh` の代わりはテストの実行ファイル自身が務める（`fakeConn`）
 - `integration_test.go` — 統合テスト（`//go:build integration`、実機 Windows SSH 必要）
 - `integration_fixture_test.go` — 統合テストが鍵ファイルを退避・復元するスクリプトの生成（ロック・実行ごとの退避名）と、そのユニットテスト（build tag なし）
 - `docs/` — 検証記録（`match-address-verification.md`）と、管理者用の配置先を通す Windows 11 仮想マシンの構築手順（`windows11-vm-test-env.md`）
@@ -48,23 +48,23 @@ make itest-all     # admin → user の順で両方
 
 ## テスト方針
 
-- ユニットテスト: 生成スクリプトの内容は `strings.Contains` で検証する
+- ユニットテスト: 生成スクリプトの内容は `strings.Contains` で検証する。配置先の判定（`targetFunctions`）は手元の PowerShell で実際に動かす（GitHub Actions では `pwsh`、WSL では `powershell.exe`。無ければスキップ）
 - リモート出力の解析は行単位の行頭一致で行う（`hasMarkerLine` / `markerValue`）。PowerShell が CLIXML を混入させるうえ、マーカーの値に配置先パスが入るため、出力全体への `strings.Contains` では分岐を取り違える。解析系のユニットテストには CLIXML 混入ケースを 1 つ含める
 - 統合テスト: build tag `integration` で分離。認証情報は 2 つの env ファイルから読む（いずれも gitignore 済み、Makefile が自動ロードするので手動 `source` 不要）:
   - `.env.integration` — 管理者アカウント（例: `pushadmin`）
   - `.env.integration.user` — 一般アカウント（例: `pushuser`）
   - 各ファイルは `export SSH_TEST_HOST=... / SSH_TEST_USER=... / SSH_TEST_PASSWORD=... / SSH_TEST_EXPECT_KEYFILE=admin|user` を定義
-  - `SSH_TEST_EXPECT_KEYFILE` は配置先の期待値。テスト対象（`resolveKeyFileTarget`）の判定から決めず、ホストの `sshd_config` から決める。未設定だと配置先を照合するテストが失敗する
+  - `SSH_TEST_EXPECT_KEYFILE` は配置先の期待値。テスト対象（配置スクリプト）の判定から決めず、ホストの `sshd_config` から決める。未設定だと配置先を照合するテストが失敗する
   - 値に 1Password の `op://<vault>/<item>/<field>` 参照を書ける。その場合 Makefile は `source` ではなく `op run --env-file` に委譲して解決する（`op` CLI とサインインが必要）
 - PR 前は `make check` を必ず実行（build + vet + test + integration テストのコンパイル検査で build tag 付きファイルの崩れを検知。`go build` は `_test.go` をコンパイルしないので使わない）
 
 ## Windows OpenSSH 固有ルール
 
-- SSH 経由の PowerShell 実行は `runRemotePowerShell` を通す。コマンドラインに載せるのは固定長の起動部（`-EncodedCommand`、UTF-16LE Base64）だけで、スクリプト本体は標準入力で渡す（既定シェルの `cmd.exe` は 8,191 文字が上限）。応答が返らなくなるのを避けるため、起動部の `-InputFormat None`・1 行だけの読み取り・必ず通る `exit` は外さず、1 本の接続で並行に呼ばない（経緯は `LESSONS.md` 2027-01-01）
+- SSH 経由の PowerShell 実行は `sshConn.runPowerShell` を通す。1 本ごとにログインが 1 回起きるので、1 回の配置で送るスクリプトは 1 本にまとめる。標準エラーは `ssh` の案内も出るので、取り込まずに画面へ流す。コマンドラインに載せるのは固定長の起動部（`-EncodedCommand`、UTF-16LE Base64）だけで、スクリプト本体は標準入力で渡す（既定シェルの `cmd.exe` は 8,191 文字が上限）。応答が返らなくなるのを避けるため、起動部の `-InputFormat None`・1 行だけの読み取り・必ず通る `exit` は外さない。最初に出す `loginMarker` で、ログインの完了を知る（経緯は `LESSONS.md` 2027-01-01）
 - 外から来た文字列（鍵のコメントなど）を PowerShell の単一引用符文字列に埋め込むときは `escapePowerShellSingleQuoted` を通す（PowerShell は曲がった引用符も区切りとみなす）
 - ACL は `.ssh` ディレクトリと鍵ファイルの両方に設定する
 - ACE は**必ず SID で指定**（言語非依存のため名前指定にしない）: `*S-1-5-18`（SYSTEM）/ `*S-1-5-32-544`（Administrators）/ `*${userSid}`（実行ユーザー、実行時に取得）の 3 つ
 - `authorized_keys` は BOM なし UTF-8 で書き込む
-- 配置先は2択で分岐（`buildDeployScript`）: Admin 判定が真なら `C:\ProgramData\ssh\administrators_authorized_keys`、それ以外は `%USERPROFILE%\.ssh\authorized_keys`
-- Admin 判定（`resolveKeyFileTarget`）は Administrators グループ所属だけでは決めない。`sshd -T -C <spec>` の `AuthorizedKeysFile` 出力（フォールバックで `sshd_config` の `Match Group administrators` ブロック）を見て、実際に administrators_authorized_keys が有効かどうかで判定する
-- `sshd -T` には `SSH_CONNECTION` から組み立てた `-C` スペックを渡し、`Match Address` まで評価させる（`parseSSHConnectionSpec`。取得失敗時は loopback 相当にフォールバック）
+- 配置先は2択で分岐（`buildDeployScript` が生成するスクリプトの中で決める）: Admin 判定が真なら `C:\ProgramData\ssh\administrators_authorized_keys`、それ以外は `%USERPROFILE%\.ssh\authorized_keys`
+- Admin 判定（`targetDecision`。スクリプトの中で行う）は Administrators グループ所属だけでは決めない。`sshd -T -C <spec>` の `AuthorizedKeysFile` 出力（フォールバックで `sshd_config` の `Match Group administrators` ブロック）を見て、実際に administrators_authorized_keys が有効かどうかで判定する
+- `sshd -T` には `SSH_CONNECTION` から組み立てた `-C` スペックを渡し、`Match Address` まで評価させる（`Get-MatchSpec`。取得失敗時は loopback 相当にフォールバック）

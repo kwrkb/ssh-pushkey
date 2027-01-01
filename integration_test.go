@@ -3,16 +3,18 @@
 package main
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/rsa"
+	"encoding/pem"
+	"errors"
 	"fmt"
-	"net"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
-	"time"
 
 	"golang.org/x/crypto/ssh"
 )
@@ -54,7 +56,7 @@ func loadTestEnv(t *testing.T) testEnv {
 }
 
 // expectAdminKeyFile は SSH_TEST_EXPECT_KEYFILE（admin / user）から、このアカウントで期待する
-// 配置先を返す。期待値はテスト対象（resolveKeyFileTarget）の外から与える必要がある。
+// 配置先を返す。期待値はテスト対象（配置スクリプトの判定）の外から与える必要がある。
 // 同じ判定結果からファイルを選んで検証すると、判定が誤っていても検証が成功してしまうため（Issue #33 AUD-005）。
 // 未設定は Skip ではなく Fatal にする（未設定のまま緑になると、どちらの判定でも通る元の状態に戻る）。
 func expectAdminKeyFile(t *testing.T) bool {
@@ -76,19 +78,23 @@ func expectAdminKeyFile(t *testing.T) bool {
 // resolveExpectedTarget は配置先を判定し、SSH_TEST_EXPECT_KEYFILE と一致することを確かめてから返す。
 // 鍵ファイルを読み書きするテストは、配置先をすべてこの関数から得る。一致しなければ鍵ファイルに触る前に止まり、
 // 一致した場合だけ返すので、以降のファイル検証の対象は期待値と同じファイルになる。
-func resolveExpectedTarget(t *testing.T, client *ssh.Client) keyFileTarget {
+//
+// 判定は配置と同じスクリプトの dry-run で行う（鍵ファイルには書かない）。
+func resolveExpectedTarget(t *testing.T, conn *sshConn) (isAdmin bool) {
 	t.Helper()
 	want := expectAdminKeyFile(t)
-	target, err := resolveKeyFileTarget(client)
+	blob := newTestPubKeyBlob(t)
+	out, err := conn.runPowerShell(buildDeployScript(blob+" x@y", blob, true))
 	if err != nil {
-		t.Fatalf("resolveKeyFileTarget failed: %v", err)
+		t.Fatalf("dry-run failed: %v\noutput:\n%s", err, out)
 	}
-	t.Logf("expected isAdmin=%v, resolved target = %+v", want, target)
-	if target.isAdmin != want {
-		t.Fatalf("resolveKeyFileTarget chose isAdmin=%v (%s), but SSH_TEST_EXPECT_KEYFILE expects isAdmin=%v",
-			target.isAdmin, target.reason, want)
+	reason := markerValue(out, "TARGET_REASON:")
+	got := strings.HasSuffix(markerValue(out, "DRY_RUN_TARGET:"), `\administrators_authorized_keys`)
+	t.Logf("expected isAdmin=%v, resolved isAdmin=%v (%s)", want, got, reason)
+	if got != want {
+		t.Fatalf("the script chose isAdmin=%v (%s), but SSH_TEST_EXPECT_KEYFILE expects isAdmin=%v", got, reason, want)
 	}
-	return target
+	return got
 }
 
 // sessionUserName は SSH_TEST_USER から、$env:USERNAME と比べられる素のアカウント名を取り出す
@@ -103,45 +109,46 @@ func sessionUserName(user string) string {
 	return user
 }
 
-// dialKeyOnly は公開鍵認証だけで接続する（パスワードには戻らない）。配置した鍵が sshd に
-// 実際に受け入れられるかを確かめるため。
-func dialKeyOnly(env testEnv, signer ssh.Signer) (*ssh.Client, error) {
-	cfg := &ssh.ClientConfig{
-		User:            env.user,
-		Auth:            []ssh.AuthMethod{ssh.PublicKeys(signer)},
-		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
-		Timeout:         15 * time.Second,
+// testConn はテスト用アカウントへの接続を返す。パスワードは SSH_ASKPASS で渡す（このテストの
+// 実行ファイル自身が、askpassEnv を見てパスワードを答える）。利用者の ssh_config・agent・known_hosts は
+// 使わず、結果が手元の設定に左右されないようにする。
+func testConn(t *testing.T, env testEnv) *sshConn {
+	t.Helper()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
 	}
-	return ssh.Dial("tcp", net.JoinHostPort(env.host, strconv.Itoa(env.port)), cfg)
+	conn := isolatedConn(t, env, "PreferredAuthentications=password,keyboard-interactive", "NumberOfPasswordPrompts=1")
+	conn.env = append(os.Environ(), askpassEnv+"=1", "SSH_ASKPASS="+exe, "SSH_ASKPASS_REQUIRE=force")
+	return conn
 }
 
-// runCleanupPowerShell は後始末のスクリプトを実行する。テスト中に remoteCommandTimeout を超えると
-// 接続は閉じられているので、その場合は新しい接続で実行する。元の接続のまま実行すると後始末が失敗し、
-// テスト用の内容が鍵ファイルに残る。
-func runCleanupPowerShell(t *testing.T, client *ssh.Client, script string) (string, error) {
+// keyOnlyConn は公開鍵認証だけで接続する（パスワードには戻らない）。配置した鍵が sshd に
+// 実際に受け入れられるかを確かめるため。
+func keyOnlyConn(t *testing.T, env testEnv, keyPath string) *sshConn {
+	return isolatedConn(t, env, "IdentityFile="+keyPath, "PreferredAuthentications=publickey", "BatchMode=yes")
+}
+
+func isolatedConn(t *testing.T, env testEnv, options ...string) *sshConn {
 	t.Helper()
-	if _, _, err := client.SendRequest("keepalive@openssh.com", true, nil); err != nil {
-		env := loadTestEnv(t)
-		fresh, err := dialSSH(env.user, env.host, env.port, env.password, true)
-		if err != nil {
-			return "", fmt.Errorf("reconnect for cleanup: %w", err)
-		}
-		defer fresh.Close()
-		client = fresh
+	options = append(options, "IdentitiesOnly=yes", "IdentityAgent=none", "ConnectTimeout=15", "LogLevel=ERROR")
+	conn, err := newSSHConn(sshOptions{dest: env.user + "@" + env.host, port: env.port, insecure: true, options: options})
+	if err != nil {
+		t.Fatal(err)
 	}
-	return runRemotePowerShell(client, script)
+	conn.args = append([]string{"-F", "none"}, conn.args...)
+	return conn
 }
 
 // backupRemoteKeyFile はリモートの authorized_keys を排他付きで退避し、復元関数を返す。
-// 呼び出し側は defer client.Close() より後で defer restore() すること（LIFO で接続が先に閉じないように）。
 // 別の実行がロック中、または中断の跡（退避ファイルやロック）が残っている場合は何も変えずに t.Fatalf する。
 // 退避・復元は remote PowerShell 内で完結させ、ファイル内容を Go 側へ吸い上げない
-// （runRemotePowerShell の出力には CLIXML 初期化ノイズが混ざるため）。詳細は integration_fixture_test.go。
-func backupRemoteKeyFile(t *testing.T, client *ssh.Client, keyFileExpr string) (restore func()) {
+// （標準出力には CLIXML 初期化ノイズが混ざるため）。詳細は integration_fixture_test.go。
+func backupRemoteKeyFile(t *testing.T, conn *sshConn, keyFileExpr string) (restore func()) {
 	t.Helper()
 	id := newFixtureID(t)
 
-	out, err := runRemotePowerShell(client, buildFixtureBackupScript(keyFileExpr, id))
+	out, err := conn.runPowerShell(buildFixtureBackupScript(keyFileExpr, id))
 	if err != nil {
 		t.Fatalf("failed to back up authorized_keys: %v", err)
 	}
@@ -159,7 +166,7 @@ func backupRemoteKeyFile(t *testing.T, client *ssh.Client, keyFileExpr string) (
 	}
 
 	return func() {
-		out, err := runCleanupPowerShell(t, client, buildFixtureRestoreScript(keyFileExpr, id))
+		out, err := conn.runPowerShell(buildFixtureRestoreScript(keyFileExpr, id))
 		if err != nil {
 			t.Errorf("failed to restore authorized_keys (manual cleanup may be required, backup id %s): %v", id, err)
 			return
@@ -176,27 +183,13 @@ func backupRemoteKeyFile(t *testing.T, client *ssh.Client, keyFileExpr string) (
 	}
 }
 
-func TestIntegration_SSHConnect(t *testing.T) {
-	env := loadTestEnv(t)
-
-	client, err := dialSSH(env.user, env.host, env.port, env.password, true)
-	if err != nil {
-		t.Fatalf("SSH connection failed: %v", err)
-	}
-	defer client.Close()
-}
-
 func TestIntegration_RemotePowerShell(t *testing.T) {
 	env := loadTestEnv(t)
 
-	client, err := dialSSH(env.user, env.host, env.port, env.password, true)
-	if err != nil {
-		t.Fatalf("SSH connection failed: %v", err)
-	}
-	defer client.Close()
+	conn := testConn(t, env)
 
 	// 変数展開が正しく動くことを確認（スクリプトの受け渡しの検証）
-	output, err := runRemotePowerShell(client, "$x = 'hello'; Write-Output $x")
+	output, err := conn.runPowerShell("$x = 'hello'; Write-Output $x")
 	if err != nil {
 		t.Fatalf("PowerShell execution failed: %v", err)
 	}
@@ -212,11 +205,7 @@ func TestIntegration_RemotePowerShell(t *testing.T) {
 func TestIntegration_RemoteExitStatus(t *testing.T) {
 	env := loadTestEnv(t)
 
-	client, err := dialSSH(env.user, env.host, env.port, env.password, true)
-	if err != nil {
-		t.Fatalf("SSH connection failed: %v", err)
-	}
-	defer client.Close()
+	conn := testConn(t, env)
 
 	tests := []struct {
 		name    string
@@ -233,7 +222,7 @@ func TestIntegration_RemoteExitStatus(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			out, err := runRemotePowerShell(client, tt.script)
+			out, err := conn.runPowerShell(tt.script)
 			if (err != nil) != tt.wantErr {
 				t.Errorf("err = %v, wantErr %v\noutput:\n%s", err, tt.wantErr, out)
 			}
@@ -244,37 +233,24 @@ func TestIntegration_RemoteExitStatus(t *testing.T) {
 	}
 }
 
-// TestIntegration_CleanupSurvivesClosedConnection は、テスト中に接続が閉じても鍵ファイルが元に
-// 戻ることを確かめる。
-func TestIntegration_CleanupSurvivesClosedConnection(t *testing.T) {
+// TestIntegration_FixtureRestoresKeyFile は、テストの退避と復元で鍵ファイルが元の内容に戻ることを確かめる。
+func TestIntegration_FixtureRestoresKeyFile(t *testing.T) {
 	env := loadTestEnv(t)
-	dial := func() *ssh.Client {
-		c, err := dialSSH(env.user, env.host, env.port, env.password, true)
-		if err != nil {
-			t.Fatalf("SSH connection failed: %v", err)
-		}
-		return c
-	}
-
-	client := dial()
-	target := resolveExpectedTarget(t, client)
-	keyFileExpr := remoteKeyFileExpr(target.isAdmin)
+	conn := testConn(t, env)
+	keyFileExpr := remoteKeyFileExpr(resolveExpectedTarget(t, conn))
 	hash := keyFileExpr + "\nif (Test-Path $keyFile) { Write-Output ('HASH:' + (Get-FileHash $keyFile).Hash) } else { Write-Output 'HASH:absent' }"
-	before, err := runRemotePowerShell(client, hash)
+	before, err := conn.runPowerShell(hash)
 	if err != nil {
 		t.Fatalf("read key file: %v", err)
 	}
 
-	restore := backupRemoteKeyFile(t, client, keyFileExpr)
-	if _, err := runRemotePowerShell(client, keyFileExpr+"\nAdd-Content $keyFile '# ssh-pushkey-itest'"); err != nil {
+	restore := backupRemoteKeyFile(t, conn, keyFileExpr)
+	if _, err := conn.runPowerShell(keyFileExpr + "\nAdd-Content $keyFile '# ssh-pushkey-itest'"); err != nil {
 		t.Errorf("modify key file: %v", err)
 	}
-	client.Close()
 	restore()
 
-	fresh := dial()
-	defer fresh.Close()
-	after, err := runRemotePowerShell(fresh, hash)
+	after, err := conn.runPowerShell(hash)
 	if err != nil {
 		t.Fatalf("read key file: %v", err)
 	}
@@ -288,11 +264,7 @@ func TestIntegration_CleanupSurvivesClosedConnection(t *testing.T) {
 func TestIntegration_KeyCommentIsNotExecuted(t *testing.T) {
 	env := loadTestEnv(t)
 
-	client, err := dialSSH(env.user, env.host, env.port, env.password, true)
-	if err != nil {
-		t.Fatalf("SSH connection failed: %v", err)
-	}
-	defer client.Close()
+	conn := testConn(t, env)
 
 	comment := "John"
 	for _, q := range []string{"'", "\u2018", "\u2019", "\u201a", "\u201b"} {
@@ -300,7 +272,7 @@ func TestIntegration_KeyCommentIsNotExecuted(t *testing.T) {
 	}
 	// 実際のコメントに改行は入らないが、区切りを抜けたときに必ず行頭へマーカーが出るようにする。
 	blob := newTestPubKeyBlob(t)
-	out, err := runRemotePowerShell(client, buildDeployScript(blob+" "+comment, blob, false, true))
+	out, err := conn.runPowerShell(buildDeployScript(blob+" "+comment, blob, true))
 	if err != nil {
 		t.Fatalf("dry-run with quotes in the comment failed: %v", err)
 	}
@@ -315,14 +287,10 @@ func TestIntegration_KeyCommentIsNotExecuted(t *testing.T) {
 func TestIntegration_AdminDetection(t *testing.T) {
 	env := loadTestEnv(t)
 
-	client, err := dialSSH(env.user, env.host, env.port, env.password, true)
-	if err != nil {
-		t.Fatalf("SSH connection failed: %v", err)
-	}
-	defer client.Close()
+	conn := testConn(t, env)
 
 	// 判定結果は、テスト対象の外から与えた期待値（SSH_TEST_EXPECT_KEYFILE）と照合する。
-	resolveExpectedTarget(t, client)
+	resolveExpectedTarget(t, conn)
 }
 
 // TestIntegration_KeyAuthAfterDeploy は、配置した鍵で実際にログインできることを確かめる。
@@ -330,8 +298,8 @@ func TestIntegration_AdminDetection(t *testing.T) {
 // 中身を見る検証は通ってしまう。sshd による公開鍵認証の成否は、判定とも期待値とも独立した
 // 検証になる（Issue #33 AUD-005）。
 //
-// 鍵はテストごとにメモリ上で生成し、秘密鍵はディスクに書かない。復元に失敗して公開鍵の行が
-// 残っても、対応する秘密鍵はどこにも無いので何も認可しない。
+// 鍵はテストごとに生成し、秘密鍵は一時フォルダに置いてテストの終わりに消す。復元に失敗して公開鍵の
+// 行が残っても、対応する秘密鍵はもう無いので何も認可しない。
 //
 // RSA 4096 は、スクリプトをコマンドラインに載せていた頃に、既定シェルが cmd.exe のホストで
 // 「The command line is too long.」になり配置できなかった鍵。
@@ -356,50 +324,50 @@ func testKeyAuthAfterDeploy(t *testing.T, priv any) {
 	t.Helper()
 	env := loadTestEnv(t)
 
-	client, err := dialSSH(env.user, env.host, env.port, env.password, true)
-	if err != nil {
-		t.Fatalf("SSH connection failed: %v", err)
-	}
-	defer client.Close()
+	conn := testConn(t, env)
 
 	// 期待する配置先と一致しなければ、鍵ファイルに触る前に止まる。
-	target := resolveExpectedTarget(t, client)
+	isAdmin := resolveExpectedTarget(t, conn)
 
 	signer, err := ssh.NewSignerFromKey(priv)
 	if err != nil {
 		t.Fatalf("create signer: %v", err)
 	}
 	pubLine := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(signer.PublicKey()))) + " ssh-pushkey-itest-ephemeral"
+	block, err := ssh.MarshalPrivateKey(priv, "")
+	if err != nil {
+		t.Fatalf("marshal private key: %v", err)
+	}
+	keyPath := filepath.Join(t.TempDir(), "key")
+	if err := os.WriteFile(keyPath, pem.EncodeToMemory(block), 0600); err != nil {
+		t.Fatal(err)
+	}
+	keyConn := keyOnlyConn(t, env, keyPath)
 
-	restore := backupRemoteKeyFile(t, client, remoteKeyFileExpr(target.isAdmin))
+	restore := backupRemoteKeyFile(t, conn, remoteKeyFileExpr(isAdmin))
 	defer restore()
 
-	// 対照: 配置前はこの鍵で認証できないこと。接続断などを拒否と取り違えないよう、
-	// 認証の拒否であることまで確かめる。sshd が publickey を提示しない設定（PubkeyAuthentication no や
-	// AuthenticationMethods の制限）では試行方法に publickey が載らないので、ここで区別して止める。
-	if c, err := dialKeyOnly(env, signer); err == nil {
-		c.Close()
+	// 対照: 配置前はこの鍵で認証できないこと。接続断などを拒否と取り違えないよう、認証の拒否で
+	// あることまで確かめる。sshd が publickey を提示しない設定では、ここで区別して止める。
+	var stderr bytes.Buffer
+	keyConn.stderr = &stderr
+	if _, err := keyConn.runPowerShell("exit 0"); err == nil {
 		t.Fatalf("precondition: the ephemeral key must not be accepted before deployment")
-	} else if !strings.Contains(err.Error(), "unable to authenticate") {
-		t.Fatalf("precondition: expected an authentication rejection before deployment, got: %v", err)
-	} else if !strings.Contains(err.Error(), "publickey") {
-		t.Fatalf("precondition: sshd did not offer publickey authentication for this account, so a key login cannot be tested: %v", err)
+	} else if !errors.Is(err, errSSHFailed) || !strings.Contains(stderr.String(), "Permission denied (") {
+		t.Fatalf("precondition: expected an authentication rejection before deployment, got: %v\n%s", err, stderr.String())
+	} else if !strings.Contains(stderr.String(), "publickey") {
+		t.Fatalf("precondition: sshd did not offer publickey authentication for this account, so a key login cannot be tested: %s", stderr.String())
 	}
+	keyConn.stderr = os.Stderr
 
-	if err := DeployKey(client, pubLine, false); err != nil {
+	if err := DeployKey(conn, pubLine, false); err != nil {
 		t.Fatalf("key deployment failed: %v", err)
 	}
 
-	keyClient, err := dialKeyOnly(env, signer)
+	// 鍵認証だけでログインでき、コマンドが動き、同じアカウントとしてログインしていること。
+	out, err := keyConn.runPowerShell("Write-Output \"KEYAUTH_USER:$env:USERNAME\"")
 	if err != nil {
 		t.Fatalf("login with the deployed key failed (the key was likely written to a file sshd does not read): %v", err)
-	}
-	defer keyClient.Close()
-
-	// 鍵認証のセッションでコマンドが動き、同じアカウントとしてログインしていること。
-	out, err := runRemotePowerShell(keyClient, "Write-Output \"KEYAUTH_USER:$env:USERNAME\"")
-	if err != nil {
-		t.Fatalf("remote command over the key-authenticated session failed: %v", err)
 	}
 	if got, want := markerValue(out, "KEYAUTH_USER:"), sessionUserName(env.user); !strings.EqualFold(got, want) {
 		t.Errorf("key-authenticated session runs as %q, want %q\noutput:\n%s", got, want, out)
@@ -414,23 +382,19 @@ func TestIntegration_DeployKey(t *testing.T) {
 		t.Fatalf("failed to read public key: %v", err)
 	}
 
-	client, err := dialSSH(env.user, env.host, env.port, env.password, true)
-	if err != nil {
-		t.Fatalf("SSH connection failed: %v", err)
-	}
-	defer client.Close()
+	conn := testConn(t, env)
 
 	// 鍵ファイルを書き換えるテストは、すべて排他付きで退避してから始め、終了時に元へ戻す。
-	target := resolveExpectedTarget(t, client)
-	restore := backupRemoteKeyFile(t, client, remoteKeyFileExpr(target.isAdmin))
+	isAdmin := resolveExpectedTarget(t, conn)
+	restore := backupRemoteKeyFile(t, conn, remoteKeyFileExpr(isAdmin))
 	defer restore()
 
-	if err := DeployKey(client, pubKey, false); err != nil {
+	if err := DeployKey(conn, pubKey, false); err != nil {
 		t.Fatalf("key deployment failed: %v", err)
 	}
 
 	// 2回目は追記せず（重複判定）、ACL の再設定だけで成功することを確認
-	if err := DeployKey(client, pubKey, false); err != nil {
+	if err := DeployKey(conn, pubKey, false); err != nil {
 		t.Fatalf("second deployment failed: %v", err)
 	}
 }
@@ -451,23 +415,19 @@ func TestIntegration_ExistingFilesStayReadable(t *testing.T) {
 		t.Fatalf("failed to read public key: %v", err)
 	}
 
-	client, err := dialSSH(env.user, env.host, env.port, env.password, true)
-	if err != nil {
-		t.Fatalf("SSH connection failed: %v", err)
-	}
-	defer client.Close()
+	conn := testConn(t, env)
 
-	target := resolveExpectedTarget(t, client)
-	keyFileExpr := remoteKeyFileExpr(target.isAdmin)
-	restore := backupRemoteKeyFile(t, client, keyFileExpr)
+	isAdmin := resolveExpectedTarget(t, conn)
+	keyFileExpr := remoteKeyFileExpr(isAdmin)
+	restore := backupRemoteKeyFile(t, conn, keyFileExpr)
 	defer restore()
 
 	// 退避（ディレクトリが無ければ作る）の後に、鍵ファイルの隣へ既存ファイルの代わりを置く。
 	// id は hex のみなので引用符のエスケープは不要。
 	sibling := keyFileExpr + "\n" +
 		fmt.Sprintf("$sibling = Join-Path (Split-Path -Parent $keyFile) 'pushkey-test-sibling-%s'\n", newFixtureID(t))
-	out, err := runRemotePowerShell(client, sibling+
-		"[System.IO.File]::WriteAllText($sibling, 'SIBLING_CONTENT')\n"+
+	out, err := conn.runPowerShell(sibling +
+		"[System.IO.File]::WriteAllText($sibling, 'SIBLING_CONTENT')\n" +
 		"Write-Output \"SIBLING_CREATED:$sibling\"\n")
 	if err != nil || !hasMarkerLine(out, "SIBLING_CREATED:") {
 		t.Fatalf("failed to create a sibling file next to the key file: %v\noutput:\n%s", err, out)
@@ -477,24 +437,24 @@ func TestIntegration_ExistingFilesStayReadable(t *testing.T) {
 	// restore より先に走らせる（defer は LIFO）。ACE が消えていても持ち主は ACL を付け直せるので、
 	// 付け直してから消す。
 	defer func() {
-		out, err := runCleanupPowerShell(t, client, sibling+
-			"if (Test-Path -LiteralPath $sibling) {\n"+
-			"  $sid = ([System.Security.Principal.WindowsIdentity]::GetCurrent()).User.Value\n"+
-			"  icacls $sibling /grant \"*${sid}:(F)\" | Out-Null\n"+
-			"  Remove-Item -LiteralPath $sibling -Force\n"+
-			"}\n"+
+		out, err := conn.runPowerShell(sibling +
+			"if (Test-Path -LiteralPath $sibling) {\n" +
+			"  $sid = ([System.Security.Principal.WindowsIdentity]::GetCurrent()).User.Value\n" +
+			"  icacls $sibling /grant \"*${sid}:(F)\" | Out-Null\n" +
+			"  Remove-Item -LiteralPath $sibling -Force\n" +
+			"}\n" +
 			"if (Test-Path -LiteralPath $sibling) { Write-Output 'SIBLING_LEFT' } else { Write-Output 'SIBLING_REMOVED' }\n")
 		if err != nil || !hasMarkerLine(out, "SIBLING_REMOVED") {
 			t.Errorf("failed to remove the sibling file %s; delete it manually: %v\noutput:\n%s", siblingPath, err, out)
 		}
 	}()
 
-	if err := DeployKey(client, pubKey, false); err != nil {
+	if err := DeployKey(conn, pubKey, false); err != nil {
 		t.Fatalf("key deployment failed: %v", err)
 	}
 
-	out, err = runRemotePowerShell(client, sibling+
-		"try { Write-Output (\"SIBLING_READ:\" + [System.IO.File]::ReadAllText($sibling)) }\n"+
+	out, err = conn.runPowerShell(sibling +
+		"try { Write-Output (\"SIBLING_READ:\" + [System.IO.File]::ReadAllText($sibling)) }\n" +
 		"catch { Write-Output (\"SIBLING_DENIED:\" + $_.Exception.Message) }\n")
 	if err != nil {
 		t.Fatalf("failed to read back the sibling file: %v", err)
@@ -516,20 +476,16 @@ func TestIntegration_DuplicateByBlob(t *testing.T) {
 		t.Fatalf("failed to read public key: %v", err)
 	}
 
-	client, err := dialSSH(env.user, env.host, env.port, env.password, true)
-	if err != nil {
-		t.Fatalf("SSH connection failed: %v", err)
-	}
-	defer client.Close()
+	conn := testConn(t, env)
 
-	target := resolveExpectedTarget(t, client)
+	isAdmin := resolveExpectedTarget(t, conn)
 	// 鍵の配置から option 行での上書きまで、すべて排他付きの退避の内側で行う。
-	keyFileExpr := remoteKeyFileExpr(target.isAdmin)
-	restore := backupRemoteKeyFile(t, client, keyFileExpr)
+	keyFileExpr := remoteKeyFileExpr(isAdmin)
+	restore := backupRemoteKeyFile(t, conn, keyFileExpr)
 	defer restore()
 
 	// 鍵を配置しておく（既にあれば idempotent にスキップされる）
-	if err := DeployKey(client, pubKey, false); err != nil {
+	if err := DeployKey(conn, pubKey, false); err != nil {
 		t.Fatalf("key deployment failed: %v", err)
 	}
 
@@ -540,7 +496,7 @@ func TestIntegration_DuplicateByBlob(t *testing.T) {
 
 	// 核心: 同一 blob・別コメントでも重複と判定されること（dry-run の DRY_RUN_DUP を確認）
 	variant := blob + " a-different-comment@elsewhere"
-	out, err := runRemotePowerShell(client, buildDeployScript(variant, blob, target.isAdmin, true))
+	out, err := conn.runPowerShell(buildDeployScript(variant, blob, true))
 	if err != nil {
 		t.Fatalf("dry-run (variant) failed: %v", err)
 	}
@@ -550,7 +506,7 @@ func TestIntegration_DuplicateByBlob(t *testing.T) {
 
 	// false-positive 防止: 別の鍵は重複と誤判定されないこと
 	otherBlob := "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINOTAREALKEYforDedupFalsePositiveCheck00"
-	out, err = runRemotePowerShell(client, buildDeployScript(otherBlob+" x@y", otherBlob, target.isAdmin, true))
+	out, err = conn.runPowerShell(buildDeployScript(otherBlob+" x@y", otherBlob, true))
 	if err != nil {
 		t.Fatalf("dry-run (other) failed: %v", err)
 	}
@@ -566,13 +522,13 @@ func TestIntegration_DuplicateByBlob(t *testing.T) {
 	// command="..." 付きで test 鍵 blob を唯一の行として書き込む（UTF-8 BOM なし、末尾改行付き）。
 	optionLine := `command="echo hi" ` + blob + " injected-with-options"
 	escapedLine := strings.ReplaceAll(optionLine, "'", "''")
-	if _, err := runRemotePowerShell(client, keyFileExpr+fmt.Sprintf(
+	if _, err := conn.runPowerShell(keyFileExpr + fmt.Sprintf(
 		"; $enc = New-Object System.Text.UTF8Encoding($false); [IO.File]::WriteAllText($keyFile, '%s' + \"`n\", $enc)",
 		escapedLine)); err != nil {
 		t.Fatalf("failed to inject option-bearing line: %v", err)
 	}
 
-	out, err = runRemotePowerShell(client, buildDeployScript(pubKey, blob, target.isAdmin, true))
+	out, err = conn.runPowerShell(buildDeployScript(pubKey, blob, true))
 	if err != nil {
 		t.Fatalf("dry-run (option-bearing) failed: %v", err)
 	}
@@ -597,32 +553,28 @@ func TestIntegration_AppendToFileWithoutTrailingNewline(t *testing.T) {
 		t.Fatalf("pubKeyBlob failed: %v", err)
 	}
 
-	client, err := dialSSH(env.user, env.host, env.port, env.password, true)
-	if err != nil {
-		t.Fatalf("SSH connection failed: %v", err)
-	}
-	defer client.Close()
+	conn := testConn(t, env)
 
-	target := resolveExpectedTarget(t, client)
+	isAdmin := resolveExpectedTarget(t, conn)
 
 	// $keyFile の決定は buildDeployScript と同じ式に合わせる。退避は排他付き
 	// （.ssh ディレクトリが無ければ退避スクリプトが作る。WriteAllText はディレクトリが無いと失敗する）。
-	keyFileExpr := remoteKeyFileExpr(target.isAdmin)
-	restore := backupRemoteKeyFile(t, client, keyFileExpr)
+	keyFileExpr := remoteKeyFileExpr(isAdmin)
+	restore := backupRemoteKeyFile(t, conn, keyFileExpr)
 	defer restore()
 
 	// 配置する鍵とは別 blob の既存行を、末尾改行なし（核心条件）で書き込む。
 	// 別 blob なので DeployKey は重複と判定せず必ず追記する。
 	seedLine := "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITRAILINGNEWLINESEEDKEY000000000000000 seed@host"
 	escapedSeed := strings.ReplaceAll(seedLine, "'", "''")
-	if _, err := runRemotePowerShell(client, keyFileExpr+fmt.Sprintf(
+	if _, err := conn.runPowerShell(keyFileExpr + fmt.Sprintf(
 		"; $enc = New-Object System.Text.UTF8Encoding($false); [IO.File]::WriteAllText($keyFile, '%s', $enc)",
 		escapedSeed)); err != nil {
 		t.Fatalf("failed to seed file without trailing newline: %v", err)
 	}
 
 	// 実書き込み（dry-run でない）で鍵を追記する。
-	if err := DeployKey(client, pubKey, false); err != nil {
+	if err := DeployKey(conn, pubKey, false); err != nil {
 		t.Fatalf("key deployment failed: %v", err)
 	}
 
@@ -635,7 +587,7 @@ func TestIntegration_AppendToFileWithoutTrailingNewline(t *testing.T) {
 			"; $hasNew = ($lines | Where-Object { $_ -like '*%s*' }).Count"+
 			"; Write-Output \"HASNEW:$hasNew\"",
 		escapedBlob)
-	out, err := runRemotePowerShell(client, check)
+	out, err := conn.runPowerShell(check)
 	if err != nil {
 		t.Fatalf("failed to inspect appended file: %v", err)
 	}
@@ -662,20 +614,16 @@ func TestIntegration_ReapplyACLOnExistingKey(t *testing.T) {
 		t.Fatalf("failed to read public key: %v", err)
 	}
 
-	client, err := dialSSH(env.user, env.host, env.port, env.password, true)
-	if err != nil {
-		t.Fatalf("SSH connection failed: %v", err)
-	}
-	defer client.Close()
+	conn := testConn(t, env)
 
-	target := resolveExpectedTarget(t, client)
+	isAdmin := resolveExpectedTarget(t, conn)
 
 	// $keyFile / $sshDir の決定は buildDeployScript と同じ式に合わせる（$sshDir は $keyFile の親）。
-	keyFileExpr := remoteKeyFileExpr(target.isAdmin)
+	keyFileExpr := remoteKeyFileExpr(isAdmin)
 	pathExpr := keyFileExpr + "; $sshDir = Split-Path -Parent $keyFile"
 
 	// 鍵の配置から ACL の破壊・修復まで、すべて排他付きの退避の内側で行う。
-	restore := backupRemoteKeyFile(t, client, keyFileExpr)
+	restore := backupRemoteKeyFile(t, conn, keyFileExpr)
 	defer restore()
 
 	// 後始末: DeployKey が修復できなかった場合でも、ディレクトリと鍵ファイルの継承を外して
@@ -686,26 +634,26 @@ func TestIntegration_ReapplyACLOnExistingKey(t *testing.T) {
 	// 鍵ファイルの内容の復元より先に走る。退避がロック中や中断の跡で t.Fatalf した場合は登録されず、
 	// 他の実行のファイルに触らない。
 	dirAce := "(OI)(CI)(F)"
-	if target.isAdmin {
+	if isAdmin {
 		dirAce = "(F)"
 	}
 	defer func() {
 		restore := pathExpr + "; $sid = ([System.Security.Principal.WindowsIdentity]::GetCurrent()).User.Value" +
 			fmt.Sprintf("; icacls $sshDir /inheritance:r /grant '*S-1-5-18:%[1]s' /grant '*S-1-5-32-544:%[1]s' /grant \"*${sid}:%[1]s\" | Out-Null", dirAce) +
 			"; icacls $keyFile /inheritance:r /grant '*S-1-5-18:(F)' /grant '*S-1-5-32-544:(F)' /grant \"*${sid}:(F)\" | Out-Null"
-		if _, rerr := runCleanupPowerShell(t, client, restore); rerr != nil {
+		if _, rerr := conn.runPowerShell(restore); rerr != nil {
 			t.Errorf("failed to restore ACL (manual cleanup may be required): %v", rerr)
 		}
 	}()
 
 	// 鍵を配置済みの状態にする（既にあれば重複扱い）
-	if err := DeployKey(client, pubKey, false); err != nil {
+	if err := DeployKey(conn, pubKey, false); err != nil {
 		t.Fatalf("key deployment failed: %v", err)
 	}
 
 	// ACL を崩す: ディレクトリと鍵ファイルの継承を再有効化する
-	if out, err := runRemotePowerShell(client, pathExpr+
-		"; icacls $sshDir /inheritance:e | Out-Null; icacls $keyFile /inheritance:e | Out-Null"+
+	if out, err := conn.runPowerShell(pathExpr +
+		"; icacls $sshDir /inheritance:e | Out-Null; icacls $keyFile /inheritance:e | Out-Null" +
 		"; if ((Get-Acl $keyFile).AreAccessRulesProtected) { Write-Output 'CORRUPT:False' } else { Write-Output 'CORRUPT:True' }"); err != nil {
 		t.Fatalf("failed to corrupt ACL: %v", err)
 	} else if !hasMarkerLine(out, "CORRUPT:True") {
@@ -713,7 +661,7 @@ func TestIntegration_ReapplyACLOnExistingKey(t *testing.T) {
 	}
 
 	// 再実行で修復されること
-	if err := DeployKey(client, pubKey, false); err != nil {
+	if err := DeployKey(conn, pubKey, false); err != nil {
 		t.Fatalf("redeployment failed: %v", err)
 	}
 
@@ -733,7 +681,7 @@ func TestIntegration_ReapplyACLOnExistingKey(t *testing.T) {
 		"; Write-Output \"$($e[0])_INHERITED:$inherited\"" +
 		"; Write-Output \"$($e[0])_FULL:$full\"" +
 		" }"
-	out, err := runRemotePowerShell(client, check)
+	out, err := conn.runPowerShell(check)
 	if err != nil {
 		t.Fatalf("failed to inspect ACL: %v", err)
 	}
@@ -745,13 +693,4 @@ func TestIntegration_ReapplyACLOnExistingKey(t *testing.T) {
 			t.Errorf("ACL should be repaired on redeploy of an existing key (missing %q)\noutput:\n%s", want, out)
 		}
 	}
-}
-
-func trimOutput(s string) string {
-	// PowerShellの出力にはCRLFが含まれる
-	b := []byte(s)
-	for len(b) > 0 && (b[len(b)-1] == '\n' || b[len(b)-1] == '\r' || b[len(b)-1] == ' ') {
-		b = b[:len(b)-1]
-	}
-	return string(b)
 }
