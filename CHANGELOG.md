@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.9.5] - 2027-01-02
+
 ### Security
 
 - A public key comment can no longer run commands on the server. PowerShell treats the curly quotes U+2018, U+2019, U+201A and U+201B as string delimiters in the same way as `'`, but only `'` was escaped when the key was placed in the deployment script. Deploying a `.pub` file with a crafted comment, for example one received from someone else, ran the commands in that comment on the server as the login user. Previous versions are affected, including with `--dry-run`. If you cannot upgrade, check the comment of a key you did not create yourself before deploying it.
@@ -15,7 +17,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 - Keys with a curly quote in the comment, such as `John’s laptop`, can now be deployed. They used to fail with a PowerShell parse error for the reason above.
 - The tool no longer waits forever when the remote PowerShell does not respond. Each remote step now has a 3-minute limit. When it is exceeded, the tool closes the connection and stops with an error that says the state of the host is unknown, unless the result had already arrived. Running it again is safe: a key that is already there is not added twice.
-
 - RSA keys of 3072 bits or more can now be deployed to hosts whose OpenSSH default shell is `cmd.exe`, which is the Windows default. The deployment script, including the key, used to be passed on the command line, and with such a key it exceeded the 8,191-character limit of `cmd.exe`, so the tool stopped with `The command line is too long.` without changing anything on the host. The script is now sent over standard input, and the command line has a short fixed length whatever the key size. Ed25519, ECDSA and RSA 2048 keys, and hosts whose default shell is PowerShell, were not affected.
 
 ## [1.9.4] - 2026-12-22
@@ -279,7 +280,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Duplicate key detection
 - PowerShell remote execution via `-EncodedCommand` (UTF-16LE Base64)
 
-[Unreleased]: https://gitlab.com/kwrkb/ssh-pushkey/-/compare/v1.9.4...HEAD
+[Unreleased]: https://gitlab.com/kwrkb/ssh-pushkey/-/compare/v1.9.5...HEAD
+[1.9.5]: https://gitlab.com/kwrkb/ssh-pushkey/-/compare/v1.9.4...v1.9.5
 [1.9.4]: https://gitlab.com/kwrkb/ssh-pushkey/-/compare/v1.9.3...v1.9.4
 [1.9.3]: https://gitlab.com/kwrkb/ssh-pushkey/-/compare/v1.9.2...v1.9.3
 [1.9.2]: https://gitlab.com/kwrkb/ssh-pushkey/-/compare/v1.9.1...v1.9.2
