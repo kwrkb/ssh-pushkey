@@ -7,7 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Security
+
+- A public key comment can no longer run commands on the server. PowerShell treats the curly quotes U+2018, U+2019, U+201A and U+201B as string delimiters in the same way as `'`, but only `'` was escaped when the key was placed in the deployment script. Deploying a `.pub` file with a crafted comment, for example one received from someone else, ran the commands in that comment on the server as the login user. Previous versions are affected, including with `--dry-run`. If you cannot upgrade, check the comment of a key you did not create yourself before deploying it.
+
 ### Fixed
+
+- Keys with a curly quote in the comment, such as `John’s laptop`, can now be deployed. They used to fail with a PowerShell parse error for the reason above.
 
 - RSA keys of 3072 bits or more can now be deployed to hosts whose OpenSSH default shell is `cmd.exe`, which is the Windows default. The deployment script, including the key, used to be passed on the command line, and with such a key it exceeded the 8,191-character limit of `cmd.exe`, so the tool stopped with `The command line is too long.` without changing anything on the host. The script is now sent over standard input, and the command line has a short fixed length whatever the key size. Ed25519, ECDSA and RSA 2048 keys, and hosts whose default shell is PowerShell, were not affected.
 

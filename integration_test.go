@@ -190,6 +190,72 @@ func TestIntegration_RemotePowerShell(t *testing.T) {
 	}
 }
 
+// TestIntegration_RemoteExitStatus は、リモートのスクリプトの失敗がエラーとして返ることを確かめる。
+// 起動部の書き方しだいで、失敗が終了コード 0 になり成功と見分けられなくなる。
+func TestIntegration_RemoteExitStatus(t *testing.T) {
+	env := loadTestEnv(t)
+
+	client, err := dialSSH(env.user, env.host, env.port, env.password, true)
+	if err != nil {
+		t.Fatalf("SSH connection failed: %v", err)
+	}
+	defer client.Close()
+
+	tests := []struct {
+		name    string
+		script  string
+		wantErr bool
+	}{
+		{"last statement succeeds", "Write-Output 'RAN'", false},
+		{"exit 0", "Write-Output 'RAN'; exit 0", false},
+		{"earlier cmdlet error is not fatal", "Get-Item C:\\nope\\nope; Write-Output 'RAN'", false},
+		{"last cmdlet fails", "Write-Output 'RAN'; Get-Item C:\\nope\\nope", true},
+		{"last native command fails", "Write-Output 'RAN'; cmd /c exit 3", true},
+		{"exit 1", "Write-Output 'RAN'; exit 1", true},
+		{"terminating error", "Write-Output 'RAN'; $ErrorActionPreference = 'Stop'; [IO.File]::ReadAllText('C:\\nope\\nope')", true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			out, err := runRemotePowerShell(client, tt.script)
+			if (err != nil) != tt.wantErr {
+				t.Errorf("err = %v, wantErr %v\noutput:\n%s", err, tt.wantErr, out)
+			}
+			if !hasMarkerLine(out, "RAN") {
+				t.Errorf("script did not run\noutput:\n%s", out)
+			}
+		})
+	}
+}
+
+// TestIntegration_KeyCommentIsNotExecuted は、鍵のコメントに PowerShell の引用符が入っていても、
+// 文字列のまま扱われることを確かめる。dry-run なので鍵ファイルには書かない。
+func TestIntegration_KeyCommentIsNotExecuted(t *testing.T) {
+	env := loadTestEnv(t)
+
+	client, err := dialSSH(env.user, env.host, env.port, env.password, true)
+	if err != nil {
+		t.Fatalf("SSH connection failed: %v", err)
+	}
+	defer client.Close()
+
+	comment := "John"
+	for _, q := range []string{"'", "\u2018", "\u2019", "\u201a", "\u201b"} {
+		comment += q + "\nWrite-Output INJECTED\n" + q
+	}
+	// 実際のコメントに改行は入らないが、区切りを抜けたときに必ず行頭へマーカーが出るようにする。
+	blob := newTestPubKeyBlob(t)
+	out, err := runRemotePowerShell(client, buildDeployScript(blob+" "+comment, blob, false, true))
+	if err != nil {
+		t.Fatalf("dry-run with quotes in the comment failed: %v", err)
+	}
+	if hasMarkerLine(out, "INJECTED") {
+		t.Errorf("the key comment was executed on the host\noutput:\n%s", out)
+	}
+	if !hasMarkerLine(out, "DRY_RUN_DUP:False") {
+		t.Errorf("unexpected dry-run output:\n%s", out)
+	}
+}
+
 func TestIntegration_AdminDetection(t *testing.T) {
 	env := loadTestEnv(t)
 

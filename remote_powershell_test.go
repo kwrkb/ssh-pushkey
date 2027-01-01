@@ -156,7 +156,11 @@ func TestPowerShellBootstrap_Invariants(t *testing.T) {
 		}
 	}
 	lines := strings.Split(powerShellBootstrap, "\n")
-	if last := lines[len(lines)-1]; !strings.HasPrefix(last, "exit ") {
-		t.Errorf("bootstrap must end with an explicit exit, got %q", last)
+	last := lines[len(lines)-1]
+	if !strings.Contains(last, "($s + \"`nexit [int](-not `$?)\")") {
+		t.Errorf("the exit code must be taken from $? inside the script block, got %q", last)
+	}
+	if !strings.HasPrefix(last, "try { ") || !strings.HasSuffix(last, "; exit 1 }") {
+		t.Errorf("bootstrap must also exit explicitly when the script throws, got %q", last)
 	}
 }

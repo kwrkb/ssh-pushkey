@@ -547,15 +547,18 @@ const powerShellCommandPrefix = "powershell -NoProfile -InputFormat None -Encode
 //     くっついて、行頭一致の判定（hasMarkerLine など）が外れることがある。
 //   - 読むのは 1 行だけにする。ReadToEnd や $input のように標準入力の終わり（EOF）を待つ読み方では、
 //     応答が返らなくなった例がある。
-//   - 最後に必ず exit する。無いと、-InputFormat None を付けていても止まることがある。終了コードは、
-//     -EncodedCommand が最後の文の成否から決める値（0 か 1）に揃える。
+//   - どう終わっても必ず exit する。無いと、-InputFormat None を付けていても止まることがある。
+//     例外は catch で受け、内容を標準エラーに書いて 1 で終わる。try の中なので、.NET の例外は
+//     $ErrorActionPreference に関わらずそこで打ち切りになる。
+//   - 終了コードは、-EncodedCommand と同じく最後の文の成否から決める。$? はスクリプトブロックの中で
+//     見る。外で見ると、中の最後の文が失敗していても常に真になり、失敗を成功と取り違える。
 //   - 行末の "." は、途中で切れたスクリプトを実行しないための終端。Base64 には現れない。
 //   - ドットソースで実行し、スクリプトを直接渡したときと同じスコープで動かす。
 const powerShellBootstrap = `$ProgressPreference = 'SilentlyContinue'
 $l = [Console]::In.ReadLine()
 if ($null -eq $l -or -not $l.EndsWith('.')) { Write-Output 'incomplete script received on stdin'; exit 1 }
-. ([scriptblock]::Create([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($l.TrimEnd('.')))))
-exit [int](-not $?)`
+$s = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($l.TrimEnd('.')))
+try { . ([scriptblock]::Create($s + "` + "`" + `nexit [int](-not ` + "`" + `$?)")) } catch { [Console]::Error.WriteLine("$_"); exit 1 }`
 
 // powerShellStdin はスクリプトを powerShellBootstrap が読む 1 行に変換する。
 // Base64 なので、リモートのコードページに左右されない。

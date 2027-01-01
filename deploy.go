@@ -10,13 +10,30 @@ import (
 	"golang.org/x/crypto/ssh"
 )
 
+// powerShellSingleQuotes は、PowerShell が単一引用符として扱う文字をすべて 2 つ重ねる。
+// PowerShell は ASCII の ' だけでなく U+2018 / U+2019 / U+201A / U+201B も文字列の区切りとみなす。
+var powerShellSingleQuotes = strings.NewReplacer(
+	"'", "''",
+	"\u2018", "\u2018\u2018",
+	"\u2019", "\u2019\u2019",
+	"\u201a", "\u201a\u201a",
+	"\u201b", "\u201b\u201b",
+)
+
+// escapePowerShellSingleQuoted は s を PowerShell の単一引用符文字列に埋め込める形にする。
+// 公開鍵のコメントは他人が書いた文字列でもあり得るため、漏れがあるとサーバー上で
+// 任意のコマンドが動く。
+func escapePowerShellSingleQuoted(s string) string {
+	return powerShellSingleQuotes.Replace(s)
+}
+
 // buildDeployScript は鍵配置の PowerShell スクリプトを生成する。
 // keyBlob は重複判定用の鍵本体（type + base64、コメント除去済み）。
 // dryRun=true の場合は配置先パスと重複判定だけを出力し、書き込み・ACL 設定・
 // ディレクトリ作成は一切行わない（本番と同じパス決定・重複ロジックを共有してドリフトを防ぐ）。
 func buildDeployScript(pubKey, keyBlob string, isAdmin bool, dryRun bool) string {
-	escapedKey := strings.ReplaceAll(pubKey, "'", "''")
-	escapedBlob := strings.ReplaceAll(keyBlob, "'", "''")
+	escapedKey := escapePowerShellSingleQuoted(pubKey)
+	escapedBlob := escapePowerShellSingleQuoted(keyBlob)
 
 	var sb strings.Builder
 

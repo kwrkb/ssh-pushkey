@@ -9,7 +9,7 @@ Windows OpenSSH サーバーへ SSH 公開鍵を配置する CLI ツール（`ss
 - `main.go` — CLI エントリポイント（引数パース、`~/.ssh/config` 解決、パスワード入力）
 - `ssh.go` — SSH 接続・known_hosts 検証・リモートコマンド実行（起動部は EncodedCommand、本体は標準入力）
 - `deploy.go` — 鍵配置ロジック（Admin 判定、スクリプト生成、ACL 設定）
-- `*_test.go` — ユニットテスト（`main_test.go` / `ssh_test.go` / `deploy_test.go` / `hostkey_verification_test.go`）
+- `*_test.go` — ユニットテスト（`main_test.go` / `ssh_test.go` / `deploy_test.go` / `hostkey_verification_test.go` / `remote_powershell_test.go`）
 - `integration_test.go` — 統合テスト（`//go:build integration`、実機 Windows SSH 必要）
 - `integration_fixture_test.go` — 統合テストが鍵ファイルを退避・復元するスクリプトの生成（ロック・実行ごとの退避名）と、そのユニットテスト（build tag なし）
 - `docs/` — 検証記録（`match-address-verification.md`）と、管理者用の配置先を通す Windows 11 仮想マシンの構築手順（`windows11-vm-test-env.md`）
@@ -60,7 +60,8 @@ make itest-all     # admin → user の順で両方
 
 ## Windows OpenSSH 固有ルール
 
-- SSH 経由の PowerShell 実行は `runRemotePowerShell` を通す。コマンドラインに載せるのは固定長の起動部（`-EncodedCommand`、UTF-16LE Base64）だけで、スクリプト本体は標準入力で渡す（既定シェルの `cmd.exe` は 8,191 文字が上限）。応答が返らなくなるのを避けるため、起動部の `-InputFormat None`・1 行だけの読み取り・末尾の `exit` は外さず、1 本の接続で並行に呼ばない（経緯は `LESSONS.md` 2027-01-01）
+- SSH 経由の PowerShell 実行は `runRemotePowerShell` を通す。コマンドラインに載せるのは固定長の起動部（`-EncodedCommand`、UTF-16LE Base64）だけで、スクリプト本体は標準入力で渡す（既定シェルの `cmd.exe` は 8,191 文字が上限）。応答が返らなくなるのを避けるため、起動部の `-InputFormat None`・1 行だけの読み取り・必ず通る `exit` は外さず、1 本の接続で並行に呼ばない（経緯は `LESSONS.md` 2027-01-01）
+- 外から来た文字列（鍵のコメントなど）を PowerShell の単一引用符文字列に埋め込むときは `escapePowerShellSingleQuoted` を通す（PowerShell は曲がった引用符も区切りとみなす）
 - ACL は `.ssh` ディレクトリと鍵ファイルの両方に設定する
 - ACE は**必ず SID で指定**（言語非依存のため名前指定にしない）: `*S-1-5-18`（SYSTEM）/ `*S-1-5-32-544`（Administrators）/ `*${userSid}`（実行ユーザー、実行時に取得）の 3 つ
 - `authorized_keys` は BOM なし UTF-8 で書き込む
