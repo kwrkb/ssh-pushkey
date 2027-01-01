@@ -54,7 +54,7 @@ ssh-pushkey myserver        # ~/.ssh/config から User/HostName/Port を解決
 
 ### デフォルト鍵の自動探索
 
-`-i` 未指定時、`ssh-copy-id` と同じロジックで公開鍵を自動探索する:
+`-i` 未指定時、公開鍵を 1 本だけ自動で選ぶ（agent の鍵をすべて登録する `ssh-copy-id` とは異なる）:
 
 1. **ssh-agent** — `ssh-add -L` を実行し、鍵があれば最初の鍵を使用
 2. **ファイルフォールバック** — `~/.ssh/id_*.pub` を glob し、更新日時が最新のものを選択

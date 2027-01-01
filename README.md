@@ -57,7 +57,7 @@ ignored gracefully.
 
 ### Default key discovery
 
-When `-i` is not specified, ssh-pushkey discovers a public key automatically (same logic as `ssh-copy-id`):
+When `-i` is not specified, ssh-pushkey discovers one public key automatically (unlike `ssh-copy-id`, which installs every key in the agent):
 
 1. **ssh-agent** — runs `ssh-add -L`; uses the first key if available
 2. **File fallback** — globs `~/.ssh/id_*.pub` and picks the newest by modification time

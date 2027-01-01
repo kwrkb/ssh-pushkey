@@ -162,7 +162,7 @@ netsh interface portproxy show v4tov4
 
 - 待ち受けるポートは、WSL 側で使われていない番号にする。WSL で sshd を動かしていると 2222 番などがふさがっていて、
   WSL から `127.0.0.1` に接続すると転送より先に WSL 自身の sshd につながる。WSL で `ss -ltn` を実行して空きを確かめる。
-- 仮想マシンの IP アドレスが変わったら、`netsh interface portproxy delete v4tov4 listenaddress=127.0.0.1 listenport=22022` で消して作り直す。
+- 仮想マシンの IP アドレスは、止めてから起動し直すと変わることがある（2027-01-01 に確認）。変わったら、`netsh interface portproxy delete v4tov4 listenaddress=127.0.0.1 listenport=22022` で消して作り直す。
 - 仮想マシンからは、接続元がホストの Default Switch 側のアドレスに見える。loopback 以外なので、`Match Address` の評価は本番に近い。
 
 WSL から、つながった先が仮想マシンの Windows の sshd であることを確かめる。
@@ -229,5 +229,6 @@ ACE が空のファイルも持ち主は ACL を付け直せるので、付け�
 | 2026-11-15 | `pushuser` | user | 統合テストではなく、以前の版で壊れたファイルの復旧手順の確認。v1.9.2 の配置スクリプトで `known_hosts`・`config`・継承したままの秘密鍵・サブフォルダーを読めなくし、復旧手順を 3 通り試した。v1.9.3 の再実行、`.ssh` への `(OI)(CI)` 付きの 1 行、ファイルごとの `/grant` のいずれでも、内容のハッシュは一致した。前の 2 つはサブフォルダーの中まで 1 回で戻った。Windows の `ssh-keygen` で作った秘密鍵は最初から壊れない。手順は `CHANGELOG.md` の 1.9.3 |
 | 2027-01-01 | `pushadmin` / `pushuser` | admin / user | スクリプト本体を標準入力で送る修正後のコードで、両アカウントとも 9 件すべて PASS（チェックポイントには戻していない）。修正前は失敗していた RSA 4096 の配置と、その鍵での認証を含む。既定シェルは `cmd.exe`（`DefaultShell` 未設定） |
 | 2027-01-01 | `pushadmin` / `pushuser` | admin / user | コードレビューの指摘（終了コード、例外時の `exit`、コメントの引用符）を直した後のコードで、両アカウントとも 11 件すべて PASS。2 アカウントの同時実行は全体が遅くなり、`go test` の既定の制限 10 分に近づくので、`-timeout 20m` を付けるか 1 つずつ回す |
+| 2027-01-02 | `pushadmin` / `pushuser` | admin / user | 応答待ちの上限と、後始末の再接続を加えたコードで、両アカウントとも 12 件すべて PASS。この後、上限の秒数だけを 60 から 180 に変えて v1.9.5 とした |
 
 環境: Windows 11 Pro（English）、OpenSSH_for_Windows_9.5、既定の `sshd_config`（管理者用ブロックは有効）。
