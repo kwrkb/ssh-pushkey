@@ -81,7 +81,7 @@ func fakeConn(t *testing.T, f fakeSSH) (*sshConn, func() fakeSSHCall) {
 	}
 	conn := &sshConn{
 		path:   exe,
-		args:   sshArgs(sshOptions{dest: "user@host"}, false),
+		args:   sshArgs(sshOptions{dest: "user@host"}, false, true),
 		dest:   "user@host",
 		env:    append(os.Environ(), fakeSSHEnv+"="+string(spec)),
 		stderr: io.Discard,
@@ -243,22 +243,22 @@ func TestRunPowerShell_TimeoutStartsAfterLogin(t *testing.T) {
 }
 
 func TestSSHArgs(t *testing.T) {
-	join := func(o sshOptions, batch bool) string { return " " + strings.Join(sshArgs(o, batch), " ") + " " }
+	join := func(o sshOptions, batch bool) string { return " " + strings.Join(sshArgs(o, batch, true), " ") + " " }
 
 	plain := join(sshOptions{dest: "myserver"}, false)
 	if !strings.HasSuffix(plain, " -- myserver ") {
 		t.Errorf("destination must come last, after --: %q", plain)
 	}
-	for _, unwanted := range []string{" -p ", "StrictHostKeyChecking", "KnownHosts", "BatchMode"} {
+	for _, unwanted := range []string{" -p ", "StrictHostKeyChecking", "KnownHosts", "BatchMode", "ControlPath"} {
 		if strings.Contains(plain, unwanted) {
 			t.Errorf("%q must be left to ssh_config by default: %q", unwanted, plain)
 		}
 	}
 
 	full := join(sshOptions{dest: "u@h", port: 2222, insecure: true,
-		options: []string{"IdentityFile=~/.ssh/old", "BatchMode=no", "RemoteCommand=evil"}}, true)
+		options: []string{"IdentityFile=~/.ssh/old", "BatchMode=no", "RemoteCommand=evil", "ControlPath=/tmp/x"}}, true)
 	// ssh は最初の値を使う。必須の指定 → 利用者の -o → 既定値の順を守ること。
-	order := []string{"RemoteCommand=none", " -p 2222 ", "IdentityFile=~/.ssh/old", "BatchMode=no", "RemoteCommand=evil",
+	order := []string{"RemoteCommand=none", "ControlPath=none", " -p 2222 ", "IdentityFile=~/.ssh/old", "BatchMode=no", "RemoteCommand=evil", "ControlPath=/tmp/x",
 		"StrictHostKeyChecking=no", "UserKnownHostsFile=/dev/null", "GlobalKnownHostsFile=/dev/null", "BatchMode=yes", " -- u@h "}
 	pos := -1
 	for _, s := range order {
@@ -267,6 +267,65 @@ func TestSSHArgs(t *testing.T) {
 			t.Errorf("%q is missing or out of order in %q", s, full)
 		}
 		pos = i
+	}
+}
+
+// 利用者の ssh_config に何が書かれていても、スクリプトを送って結果を受け取れる設定になること。
+// 実際の ssh に設定を解釈させて（-G。接続はしない）確かめる。
+func TestSSHArgs_OverrideUserConfig(t *testing.T) {
+	path, err := exec.LookPath("ssh")
+	if err != nil {
+		t.Skip("no ssh on this machine")
+	}
+	if !supportsSessionOptions(path) {
+		t.Skip("this ssh is older than 8.7")
+	}
+	config := filepath.Join(t.TempDir(), "config")
+	if err := os.WriteFile(config, []byte(`IgnoreUnknown OptionFromAnotherOS
+Host tunnel
+  OptionFromAnotherOS yes
+  SessionType none
+  StdinNull yes
+  ForkAfterAuthentication yes
+  RemoteCommand top
+  RequestTTY force
+  LocalForward 8080 localhost:80
+  PermitLocalCommand yes
+  LocalCommand echo x
+  ForwardAgent yes
+  ControlMaster auto
+  ControlPersist 10m
+  ControlPath /tmp/pushkey-test-%C
+`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	resolve := func(insecure bool) string {
+		t.Helper()
+		args := append([]string{"-G", "-F", config}, sshArgs(sshOptions{dest: "tunnel", insecure: insecure}, false, true)...)
+		out, err := exec.Command(path, args...).CombinedOutput()
+		if err != nil {
+			t.Fatalf("ssh -G: %v\n%s", err, out)
+		}
+		return "\n" + strings.ReplaceAll(strings.ToLower(string(out)), "\r\n", "\n")
+	}
+
+	got := resolve(false)
+	for _, want := range []string{"sessiontype default", "stdinnull no", "forkafterauthentication no",
+		"requesttty false", "permitlocalcommand no", "forwardagent no", "clearallforwardings yes"} {
+		if !strings.Contains(got, "\n"+want+"\n") {
+			t.Errorf("want %q in the resolved configuration:\n%s", want, got)
+		}
+	}
+	for _, unwanted := range []string{"\nremotecommand top", "\nlocalforward "} {
+		if strings.Contains(got, unwanted) {
+			t.Errorf("unwanted %q in the resolved configuration:\n%s", unwanted, got)
+		}
+	}
+	if !strings.Contains(got, "\ncontrolpath /tmp/pushkey-test-") {
+		t.Errorf("connection sharing must be left to the user:\n%s", got)
+	}
+	if got := resolve(true); strings.Contains(got, "\ncontrolpath /") {
+		t.Errorf("an unverified connection must not be shared:\n%s", got)
 	}
 }
 
@@ -306,8 +365,8 @@ func TestPowerShellBootstrap_Invariants(t *testing.T) {
 	if read < 0 {
 		t.Error("bootstrap must read a single line")
 	}
-	if login := strings.Index(powerShellBootstrap, loginMarker); login < 0 || login > read {
-		t.Error("bootstrap must report the login before it waits for the script")
+	if login := strings.Index(powerShellBootstrap, "WriteLine()\n[Console]::Out.WriteLine('"+loginMarker+"')"); login < 0 || login > read {
+		t.Error("bootstrap must report the login, on a line of its own, before it waits for the script")
 	}
 	for _, s := range []string{"ReadToEnd", "$input"} {
 		if strings.Contains(powerShellBootstrap, s) {

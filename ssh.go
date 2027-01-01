@@ -52,12 +52,26 @@ func newSSHConn(o sshOptions) (*sshConn, error) {
 	// Windows の ssh は、使えるコンソールが無いと、何も表示しないまま入力を待ち続ける。
 	// 他の OS では ssh 自身がエラーで終わる。
 	batch := runtime.GOOS == "windows" && !term.IsTerminal(int(os.Stdin.Fd()))
-	return &sshConn{path: path, args: sshArgs(o, batch), dest: o.dest, batch: batch, stderr: os.Stderr}, nil
+	return &sshConn{path: path, args: sshArgs(o, batch, supportsSessionOptions(path)), dest: o.dest, batch: batch, stderr: os.Stderr}, nil
+}
+
+// sessionOptions は、コマンドの実行と標準入力を妨げる ssh_config の設定を打ち消す。トンネル専用の
+// 接続先に書かれることが多い。SessionType=none だとコマンドが実行されないまま止まり、
+// StdinNull=yes だとスクリプトが届かず、ForkAfterAuthentication=yes だと結果の前に ssh が終わる。
+var sessionOptions = []string{"-o", "SessionType=default", "-o", "StdinNull=no", "-o", "ForkAfterAuthentication=no"}
+
+// supportsSessionOptions は、ssh が sessionOptions を知っているか（OpenSSH 8.7 以降）を返す。知らない版は
+// 未知の設定があると起動に失敗するので、付けてはいけない（その版では ssh_config にも書けない）。
+// IgnoreUnknown を付けて渡す手は使えない。利用者の ssh_config の IgnoreUnknown を打ち消してしまう。
+// -G は設定を表示するだけで、接続はしない。
+func supportsSessionOptions(path string) bool {
+	args := append([]string{"-F", "none", "-G"}, sessionOptions...)
+	return exec.Command(path, append(args, "localhost")...).Run() == nil
 }
 
 // sshArgs は接続先までの引数を組み立てる。ssh は同じ設定が複数あると最初の値を使うので、
 // 譲れない指定、利用者の -o、既定値の順に並べる。
-func sshArgs(o sshOptions, batch bool) []string {
+func sshArgs(o sshOptions, batch, withSessionOptions bool) []string {
 	args := []string{
 		"-T", // 端末を割り当てない（出力を解析するため）
 		"-a", // agent と X11 の転送はリモートで使わない
@@ -66,6 +80,16 @@ func sshArgs(o sshOptions, batch bool) []string {
 		"-o", "RemoteCommand=none",
 		// 転送の設定があると、ポートの競合で警告や失敗が起きる。
 		"-o", "ClearAllForwardings=yes",
+		// LocalCommand は標準入力と標準出力を共有するので、スクリプトを読んだり、出力に混ざったりする。
+		"-o", "PermitLocalCommand=no",
+	}
+	if withSessionOptions {
+		args = append(args, sessionOptions...)
+	}
+	if o.insecure {
+		// 接続の共有が設定されていると、ホスト鍵を検証していない接続が残り、後の普通の ssh が
+		// 警告なしでそれを使ってしまう。
+		args = append(args, "-o", "ControlPath=none")
 	}
 	if o.port != 0 {
 		args = append(args, "-p", strconv.Itoa(o.port))
@@ -124,7 +148,8 @@ const loginMarker = "SSH_PUSHKEY_LOGIN_OK"
 // 超え、RSA 3072 以上の鍵を配置できない。そのため、コマンドラインに載せるのはこの固定長の部分だけにする。
 //
 //   - 進捗表示を止める。標準エラーに出る進捗の CLIXML が画面に混ざるのを防ぐ。
-//   - loginMarker を、スクリプトを待つ前に出す。
+//   - loginMarker を、スクリプトを待つ前に出す。既定シェルのプロファイルなどが改行なしで何かを
+//     出していても行頭に来るよう、先に改行を出す。
 //   - 読むのは 1 行だけにする。ReadToEnd や $input のように標準入力の終わり（EOF）を待つ読み方では、
 //     応答が返らなくなった例がある。
 //   - どう終わっても必ず exit する。無いと、-InputFormat None を付けていても止まることがある。
@@ -135,6 +160,7 @@ const loginMarker = "SSH_PUSHKEY_LOGIN_OK"
 //   - 行末の "." は、途中で切れたスクリプトを実行しないための終端。Base64 には現れない。
 //   - ドットソースで実行し、スクリプトを直接渡したときと同じスコープで動かす。
 const powerShellBootstrap = `$ProgressPreference = 'SilentlyContinue'
+[Console]::Out.WriteLine()
 [Console]::Out.WriteLine('` + loginMarker + `')
 $l = [Console]::In.ReadLine()
 if ($null -eq $l -or -not $l.EndsWith('.')) { Write-Output 'incomplete script received on stdin'; exit 1 }

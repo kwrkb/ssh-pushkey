@@ -24,7 +24,7 @@ scoop install ssh-pushkey
 ソースから入れる場合（Go 1.27.5 以降が必要）:
 
 ```bash
-go install github.com/kwrkb/ssh-pushkey@latest
+go install github.com/kwrkb/ssh-pushkey/v2@latest
 ```
 
 [GitLab Releases](https://gitlab.com/kwrkb/ssh-pushkey/-/releases) はミラー。同じプラットフォーム構成をビルドしているが、生バイナリのみで checksums ファイルは無い。特に理由が無ければ GitHub を使う。
@@ -51,7 +51,7 @@ ssh-pushkey myserver        # ~/.ssh/config の Host エイリアス
 
 `-i` は**配置する公開鍵**で、ログインに使う鍵ではない。ログインに使う鍵は `~/.ssh/config` か `-o IdentityFile=<path>` で選ぶ。
 
-設定にあるポート転送と `RemoteCommand` は、配置の間だけ無効にする。
+配置の妨げになる設定（ポート転送、`RemoteCommand`、`LocalCommand`、`SessionType none` など）は、配置の間だけ無効にする。
 
 `ssh` の版によっては、コマンドラインの Windows ドメインアカウント（`DOMAIN\user@host`）を受け付けない。その場合は、`Host` エイリアスの下に `User DOMAIN\user` と書く。
 

@@ -117,5 +117,5 @@ tarball がある層）。
 
 ## リポジトリ
 
-- モジュールパス: `github.com/kwrkb/ssh-pushkey`
+- モジュールパス: `github.com/kwrkb/ssh-pushkey/v2`
 - デュアルリモート: `origin` = GitHub（プライマリ・canonical な配布元）、`gitlab` = GitLab（サブ）

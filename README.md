@@ -24,7 +24,7 @@ On any platform, download an archive from **[GitHub Releases](https://github.com
 Or install from source (requires Go 1.27.5 or later):
 
 ```bash
-go install github.com/kwrkb/ssh-pushkey@latest
+go install github.com/kwrkb/ssh-pushkey/v2@latest
 ```
 
 [GitLab Releases](https://gitlab.com/kwrkb/ssh-pushkey/-/releases) is a mirror. It publishes the same set of platform builds, but as bare binaries with no checksums file — prefer GitHub unless you specifically need the GitLab mirror.
@@ -51,7 +51,7 @@ ssh-pushkey myserver        # Host alias from ~/.ssh/config
 
 `-i` is the **public key to deploy**, not the key to log in with. Choose the latter in `~/.ssh/config` or with `-o IdentityFile=<path>`.
 
-Port forwardings and `RemoteCommand` in the configuration are turned off for the deployment.
+Settings that would get in the way, such as port forwardings, `RemoteCommand`, `LocalCommand` and `SessionType none`, are turned off for the deployment.
 
 Some versions of `ssh` reject a Windows domain account on the command line (`DOMAIN\user@host`). Put it in the configuration instead, as `User DOMAIN\user` under a `Host` alias.
 

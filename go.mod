@@ -1,4 +1,4 @@
-module github.com/kwrkb/ssh-pushkey
+module github.com/kwrkb/ssh-pushkey/v2
 
 go 1.27.5
 
