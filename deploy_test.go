@@ -3,6 +3,7 @@ package main
 import (
 	"crypto/ed25519"
 	"crypto/rand"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -143,6 +144,21 @@ func TestBuildDeployScript_EscapesSingleQuotes(t *testing.T) {
 
 	if !strings.Contains(script, "it''s a test") {
 		t.Errorf("single quotes should be escaped with double single quotes\n\nscript:\n%s", script)
+	}
+}
+
+// PowerShell は曲がった引用符も単一引用符として扱う。1 種類でも漏れると、鍵のコメントで文字列が
+// 終わり、続きがサーバー上でコマンドとして動く。
+func TestBuildDeployScript_EscapesAllPowerShellSingleQuotes(t *testing.T) {
+	for _, q := range []string{"'", "\u2018", "\u2019", "\u201a", "\u201b"} {
+		t.Run(fmt.Sprintf("%U", []rune(q)[0]), func(t *testing.T) {
+			pubKey := "ssh-ed25519 AAAA x" + q + "; Write-Output INJECTED; " + q
+			script := buildDeployScript(pubKey, "ssh-ed25519 AAAA", false, false)
+			want := "$pubKey = 'ssh-ed25519 AAAA x" + q + q + "; Write-Output INJECTED; " + q + q + "'\n"
+			if !strings.Contains(script, want) {
+				t.Errorf("quote %q must be doubled inside the single-quoted string", q)
+			}
+		})
 	}
 }
 

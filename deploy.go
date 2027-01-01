@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"path"
@@ -10,13 +11,30 @@ import (
 	"golang.org/x/crypto/ssh"
 )
 
+// powerShellSingleQuotes は、PowerShell が単一引用符として扱う文字をすべて 2 つ重ねる。
+// PowerShell は ASCII の ' だけでなく U+2018 / U+2019 / U+201A / U+201B も文字列の区切りとみなす。
+var powerShellSingleQuotes = strings.NewReplacer(
+	"'", "''",
+	"\u2018", "\u2018\u2018",
+	"\u2019", "\u2019\u2019",
+	"\u201a", "\u201a\u201a",
+	"\u201b", "\u201b\u201b",
+)
+
+// escapePowerShellSingleQuoted は s を PowerShell の単一引用符文字列に埋め込める形にする。
+// 公開鍵のコメントは他人が書いた文字列でもあり得るため、漏れがあるとサーバー上で
+// 任意のコマンドが動く。
+func escapePowerShellSingleQuoted(s string) string {
+	return powerShellSingleQuotes.Replace(s)
+}
+
 // buildDeployScript は鍵配置の PowerShell スクリプトを生成する。
 // keyBlob は重複判定用の鍵本体（type + base64、コメント除去済み）。
 // dryRun=true の場合は配置先パスと重複判定だけを出力し、書き込み・ACL 設定・
 // ディレクトリ作成は一切行わない（本番と同じパス決定・重複ロジックを共有してドリフトを防ぐ）。
 func buildDeployScript(pubKey, keyBlob string, isAdmin bool, dryRun bool) string {
-	escapedKey := strings.ReplaceAll(pubKey, "'", "''")
-	escapedBlob := strings.ReplaceAll(keyBlob, "'", "''")
+	escapedKey := escapePowerShellSingleQuoted(pubKey)
+	escapedBlob := escapePowerShellSingleQuoted(keyBlob)
 
 	var sb strings.Builder
 
@@ -333,11 +351,16 @@ func parseSSHConnectionSpec(sshConnection string) (string, bool) {
 
 // resolveKeyFileTarget は鍵の配置先を決定する。
 // sshd -T による Match 評価済み実効値を優先し、失敗時は sshd_config テキストパースにフォールバックする。
+// 応答が無いとき（errRemoteTimeout）はフォールバックせずに中断する。接続はもう閉じており、続けても
+// 後の処理が別のエラーで失敗して、本当の原因が見えなくなる。
 func resolveKeyFileTarget(client *ssh.Client) (keyFileTarget, error) {
 	// Step 1: Administrators グループ判定
 	fmt.Println("=> Checking Administrators group...")
 	checkScript := "$id = [System.Security.Principal.WindowsIdentity]::GetCurrent(); $principal = New-Object System.Security.Principal.WindowsPrincipal($id); $principal.IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)"
 	output, err := runRemotePowerShell(client, checkScript)
+	if errors.Is(err, errRemoteTimeout) {
+		return keyFileTarget{}, err
+	}
 	if err != nil {
 		if looksLikeNonWindows(output) {
 			return keyFileTarget{}, fmt.Errorf("remote host does not appear to be Windows; ssh-pushkey targets Windows OpenSSH servers")
@@ -358,6 +381,9 @@ func resolveKeyFileTarget(client *ssh.Client) (keyFileTarget, error) {
 	// 実際の接続元/先アドレスを SSH_CONNECTION から導出し、Match ルール（Match Address/Host 等）が
 	// loopback ではなく実接続に対して評価されるようにする。取得失敗時は localhost にフォールバック。
 	connOut, connErr := runRemotePowerShell(client, "Write-Output $env:SSH_CONNECTION")
+	if errors.Is(connErr, errRemoteTimeout) {
+		return keyFileTarget{}, connErr
+	}
 	specSuffix := sshdMatchSpecFallback
 	if connErr == nil {
 		specSuffix = sshdMatchSpecSuffixFromOutput(connOut)
@@ -378,6 +404,9 @@ try {
     Write-Output 'SSHD_T_FAILED'
 }`, specSuffix)
 	sshdTOut, sshdTErr := runRemotePowerShell(client, sshdTScript)
+	if errors.Is(sshdTErr, errRemoteTimeout) {
+		return keyFileTarget{}, sshdTErr
+	}
 	if sshdTErr == nil && strings.Contains(sshdTOut, "SSHD_T_OK") {
 		isAdmin, ok := effectiveAdminKeysFromSshdT(sshdTOut)
 		if ok {
@@ -424,6 +453,9 @@ if ($inMatchBlock -and $foundAuthKeysFile) {
     Write-Output 'NO_MATCH_BLOCK'
 }`
 	configOut, configErr := runRemotePowerShell(client, sshdScript)
+	if errors.Is(configErr, errRemoteTimeout) {
+		return keyFileTarget{}, configErr
+	}
 	if configErr != nil {
 		fmt.Println("=> Skipping sshd_config check, deploying to user directory")
 		return keyFileTarget{isAdmin: false, reason: "sshd_config check failed, deploying to user directory"}, nil
@@ -467,6 +499,13 @@ func DeployKey(client *ssh.Client, pubKey string, dryRun bool) error {
 	script := buildDeployScript(pubKey, blob, target.isAdmin, dryRun)
 	output, err := runRemotePowerShell(client, script)
 	result := strings.TrimSpace(output)
+
+	// 結果マーカーはスクリプトの最後に出すので、届いていれば処理は終わっている。その後に
+	// セッションが閉じず上限を超えただけなら、届いた結果に従う。
+	if errors.Is(err, errRemoteTimeout) &&
+		(hasMarkerLine(result, "KEY_DEPLOYED:") || hasMarkerLine(result, "KEY_ALREADY_EXISTS:") || hasMarkerLine(result, "DRY_RUN_DUP:")) {
+		err = nil
+	}
 
 	// exit 1 でエラーが返る場合もマーカーを優先チェック
 	switch {

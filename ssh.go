@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"crypto/hmac"
 	"crypto/sha1"
 	"encoding/base64"
@@ -13,6 +14,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf16"
 
@@ -535,23 +537,102 @@ func encodePowerShellCommand(script string) string {
 	return base64.StdEncoding.EncodeToString(bytes)
 }
 
-// runRemotePowerShell はPowerShellスクリプトを-EncodedCommand経由で安全に実行する。
-func runRemotePowerShell(client *ssh.Client, script string) (string, error) {
-	encoded := encodePowerShellCommand(script)
-	command := fmt.Sprintf("powershell -NoProfile -EncodedCommand %s", encoded)
-	return runRemoteCommand(client, command)
+// powerShellCommandPrefix の -InputFormat None は、PowerShell 本体に標準入力を読ませない指定。
+// 無いと、本体も標準入力の終わりを待つため、スクリプトが終わっても応答が返らないことがある。
+const powerShellCommandPrefix = "powershell -NoProfile -InputFormat None -EncodedCommand "
+
+// powerShellBootstrap は、標準入力の 1 行で受け取ったスクリプトを実行する PowerShell。
+// スクリプト本体をコマンドラインに載せると、既定シェルが cmd.exe のホストでは 8,191 文字の上限を
+// 超え、RSA 3072 以上の鍵を配置できない。そのため、コマンドラインに載せるのはこの固定長の部分だけにする。
+//
+//   - 進捗表示を止める。標準エラーに出る進捗の CLIXML は改行で終わらず、結果マーカーの行頭に
+//     くっついて、行頭一致の判定（hasMarkerLine など）が外れることがある。
+//   - 読むのは 1 行だけにする。ReadToEnd や $input のように標準入力の終わり（EOF）を待つ読み方では、
+//     応答が返らなくなった例がある。
+//   - どう終わっても必ず exit する。無いと、-InputFormat None を付けていても止まることがある。
+//     例外は catch で受け、内容を標準エラーに書いて 1 で終わる。try の中なので、.NET の例外は
+//     $ErrorActionPreference に関わらずそこで打ち切りになる。
+//   - 終了コードは、-EncodedCommand と同じく最後の文の成否から決める。$? はスクリプトブロックの中で
+//     見る。外で見ると、中の最後の文が失敗していても常に真になり、失敗を成功と取り違える。
+//   - 行末の "." は、途中で切れたスクリプトを実行しないための終端。Base64 には現れない。
+//   - ドットソースで実行し、スクリプトを直接渡したときと同じスコープで動かす。
+const powerShellBootstrap = `$ProgressPreference = 'SilentlyContinue'
+$l = [Console]::In.ReadLine()
+if ($null -eq $l -or -not $l.EndsWith('.')) { Write-Output 'incomplete script received on stdin'; exit 1 }
+$s = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($l.TrimEnd('.')))
+try { . ([scriptblock]::Create($s + "` + "`" + `nexit [int](-not ` + "`" + `$?)")) } catch { [Console]::Error.WriteLine("$_"); exit 1 }`
+
+// powerShellStdin はスクリプトを powerShellBootstrap が読む 1 行に変換する。
+// Base64 なので、リモートのコードページに左右されない。
+func powerShellStdin(script string) string {
+	return base64.StdEncoding.EncodeToString([]byte(script)) + ".\n"
 }
 
-func runRemoteCommand(client *ssh.Client, command string) (string, error) {
+// runRemotePowerShell はPowerShellスクリプトをリモートで安全に実行する。
+// 起動部を -EncodedCommand で、スクリプト本体を標準入力で渡す。
+// 1 本の接続で並行に呼ばないこと。並行に呼ぶと、まれに（実測で 100 回に 1 回ほど）応答が返らなくなる。
+func runRemotePowerShell(client *ssh.Client, script string) (string, error) {
+	return runRemoteCommand(client, powerShellCommandPrefix+encodePowerShellCommand(powerShellBootstrap), powerShellStdin(script))
+}
+
+// remoteCommandTimeout は、リモートのスクリプト 1 本を待つ上限。実測では通常 3〜5 秒、負荷を
+// かけても 13 秒ほどで終わる。無限に待つのを防ぐためのものなので、遅いホストを打ち切らないよう
+// 長めに取る。テストで短くするため変数にしている。
+var remoteCommandTimeout = 180 * time.Second
+
+// errRemoteTimeout は、リモートの処理が remoteCommandTimeout 以内に終わらなかったことを示す。
+// 処理がどこまで進んだかは分からないので、呼び出し側は別の手段で続けずに中断すること。
+var errRemoteTimeout = errors.New("no response from the remote host; its state is unknown, so run ssh-pushkey again to finish (a key that is already there is not added twice)")
+
+// syncBuffer は、書き込みの途中でも読み出せるバッファ。上限を超えたとき、まだ動いている
+// セッションからそれまでに届いた出力を取り出すために使う。
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// runRemoteCommand はコマンドを実行して出力（標準出力と標準エラー）を返す。remoteCommandTimeout を
+// 超えたら接続ごと閉じ、それまでに届いた出力と errRemoteTimeout を返す（以後、この client は使えない）。
+func runRemoteCommand(client *ssh.Client, command, stdin string) (string, error) {
+	var output syncBuffer
+	done := make(chan error, 1)
+	go func() { done <- runSession(client, command, stdin, &output) }()
+
+	timer := time.NewTimer(remoteCommandTimeout)
+	defer timer.Stop()
+	select {
+	case err := <-done:
+		return output.String(), err
+	case <-timer.C:
+		client.Close()
+		return output.String(), fmt.Errorf("timed out after %s: %w", remoteCommandTimeout, errRemoteTimeout)
+	}
+}
+
+func runSession(client *ssh.Client, command, stdin string, output *syncBuffer) error {
 	session, err := client.NewSession()
 	if err != nil {
-		return "", fmt.Errorf("failed to create session: %w", err)
+		return fmt.Errorf("failed to create session: %w", err)
 	}
 	defer session.Close()
 
-	output, err := session.CombinedOutput(command)
-	if err != nil {
-		return string(output), fmt.Errorf("command execution failed: %w\noutput: %s", err, output)
+	session.Stdin = strings.NewReader(stdin)
+	session.Stdout = output
+	session.Stderr = output
+	if err := session.Run(command); err != nil {
+		return fmt.Errorf("command execution failed: %w\noutput: %s", err, output.String())
 	}
-	return string(output), nil
+	return nil
 }
