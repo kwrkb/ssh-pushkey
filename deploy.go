@@ -3,12 +3,7 @@ package main
 import (
 	"errors"
 	"fmt"
-	"net"
-	"path"
-	"strconv"
 	"strings"
-
-	"golang.org/x/crypto/ssh"
 )
 
 // powerShellSingleQuotes は、PowerShell が単一引用符として扱う文字をすべて 2 つ重ねる。
@@ -28,11 +23,93 @@ func escapePowerShellSingleQuoted(s string) string {
 	return powerShellSingleQuotes.Replace(s)
 }
 
-// buildDeployScript は鍵配置の PowerShell スクリプトを生成する。
+// targetFunctions は、配置先の判定のうち文字列の解釈だけを行う PowerShell 関数。ホストの状態に
+// 触らないので、targetFunctions だけを手元の PowerShell で動かしてテストできる。
+//
+// Get-MatchSpec は SSH_CONNECTION（"<client_ip> <client_port> <server_ip> <server_port>"）から
+// `sshd -T -C` に渡す接続の条件を作る。Match Address などを、loopback ではなく実際の接続に対して
+// 評価させるため。host も addr と同じ実 IP にする（loopback を装わず、host を必須とする古い sshd にも
+// 対応する）。形式が違えば loopback 相当に戻す。IP の形は正規表現でも確かめる。IPAddress::TryParse は
+// "1" のような数字だけの値や、ゾーン付きの値も受け付けるため。
+//
+// Get-SshdTTarget は `sshd -T` の出力から、実際に使われる AuthorizedKeysFile を見る。
+// 該当する行が無ければ空を返す。
+//
+// Get-ConfigTarget は `sshd -T` が使えないときの代わりに、sshd_config の
+// Match Group administrators ブロックを読む。
+const targetFunctions = `function Get-MatchSpec([string]$conn) {
+  $f = @($conn -split '\s+' | Where-Object { $_ -ne '' })
+  $ok = $f.Count -eq 4
+  if ($ok) {
+    foreach ($a in @($f[0], $f[2])) {
+      $ip = $null
+      if ($a -notmatch '^[0-9a-f:.]*[:.][0-9a-f:.]*$' -or -not [System.Net.IPAddress]::TryParse($a, [ref]$ip)) { $ok = $false }
+    }
+  }
+  if ($ok) { $ok = $f[3] -match '^[0-9]{1,5}$' -and [int]$f[3] -ge 1 -and [int]$f[3] -le 65535 }
+  if (-not $ok) { return 'host=localhost,addr=127.0.0.1' }
+  return ('host={0},addr={0},laddr={1},lport={2}' -f $f[0], $f[2], $f[3])
+}
+function Get-SshdTTarget([string[]]$lines) {
+  foreach ($line in $lines) {
+    if ($line -match '^\s*authorizedkeysfile\s+(.+)$') {
+      if ($Matches[1] -like '*administrators_authorized_keys*') { return 'sshd-t-admin' }
+      return 'sshd-t-user'
+    }
+  }
+  return ''
+}
+function Get-ConfigTarget([string[]]$lines) {
+  $inMatchBlock = $false
+  foreach ($line in $lines) {
+    if ($line -match '^\s*Match\s+Group\s+administrators\s*(#.*)?$') { $inMatchBlock = $true; continue }
+    if (-not $inMatchBlock) { continue }
+    if ($line -match '^\s*Match\s') { break }
+    if ($line -match '^\s*AuthorizedKeysFile\s+(.+)$') {
+      if ($Matches[1] -like '*administrators_authorized_keys*') { return 'config-admin' }
+      break
+    }
+  }
+  if ($inMatchBlock) { return 'config-other-file' }
+  return 'config-no-block'
+}
+`
+
+// targetDecision は配置先を決め、$isAdmin と TARGET_REASON マーカーで結果を示す。
+// Administrators に属するだけでは決めず、sshd が実際に administrators_authorized_keys を見るかで判定する。
+// `sshd -T` による Match 評価済みの実効値を優先し、使えなければ sshd_config を読む。
+// どちらでも確かめられなければ、ユーザー側に置く。
+const targetDecision = `$reason = 'standard-user'
+$inAdmins = $false
+try {
+  $principal = New-Object System.Security.Principal.WindowsPrincipal([System.Security.Principal.WindowsIdentity]::GetCurrent())
+  $inAdmins = $principal.IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)
+} catch { $reason = 'admin-check-failed' }
+if ($inAdmins) {
+  $reason = ''
+  try {
+    $spec = "user=$env:USERNAME," + (Get-MatchSpec $env:SSH_CONNECTION)
+    $effective = & sshd -T -C $spec 2>$null
+    if ($LASTEXITCODE -eq 0) { $reason = Get-SshdTTarget $effective }
+  } catch { }
+  if (-not $reason) {
+    try {
+      $configPath = 'C:\ProgramData\ssh\sshd_config'
+      $config = @()
+      if (Test-Path $configPath) { $config = @(Get-Content $configPath) }
+      $reason = Get-ConfigTarget $config
+    } catch { $reason = 'config-unreadable' }
+  }
+}
+$isAdmin = @('sshd-t-admin', 'config-admin') -contains $reason
+Write-Output "TARGET_REASON:$reason"
+`
+
+// buildDeployScript は、配置先の判定から鍵の配置までを行う PowerShell スクリプトを生成する。
 // keyBlob は重複判定用の鍵本体（type + base64、コメント除去済み）。
 // dryRun=true の場合は配置先パスと重複判定だけを出力し、書き込み・ACL 設定・
 // ディレクトリ作成は一切行わない（本番と同じパス決定・重複ロジックを共有してドリフトを防ぐ）。
-func buildDeployScript(pubKey, keyBlob string, isAdmin bool, dryRun bool) string {
+func buildDeployScript(pubKey, keyBlob string, dryRun bool) string {
 	escapedKey := escapePowerShellSingleQuoted(pubKey)
 	escapedBlob := escapePowerShellSingleQuoted(keyBlob)
 
@@ -43,13 +120,19 @@ func buildDeployScript(pubKey, keyBlob string, isAdmin bool, dryRun bool) string
 	sb.WriteString(fmt.Sprintf("$keyBlob = '%s'\n", escapedBlob))
 	sb.WriteString(fmt.Sprintf("$dryRun = $%t\n", dryRun))
 
-	if isAdmin {
-		sb.WriteString("$keyFile = 'C:\\ProgramData\\ssh\\administrators_authorized_keys'\n")
-		sb.WriteString("$sshDir = 'C:\\ProgramData\\ssh'\n")
-	} else {
-		sb.WriteString("$keyFile = Join-Path $env:USERPROFILE '.ssh\\authorized_keys'\n")
-		sb.WriteString("$sshDir = Join-Path $env:USERPROFILE '.ssh'\n")
-	}
+	// 他の OS の PowerShell に "powershell" の名前でつながった場合に、何も変えずに止まる。
+	sb.WriteString("if ($env:OS -ne 'Windows_NT') { Write-Output 'NOT_WINDOWS'; exit 1 }\n")
+
+	sb.WriteString(targetFunctions)
+	sb.WriteString(targetDecision)
+	sb.WriteString(`if ($isAdmin) {
+  $keyFile = 'C:\ProgramData\ssh\administrators_authorized_keys'
+  $sshDir = 'C:\ProgramData\ssh'
+} else {
+  $keyFile = Join-Path $env:USERPROFILE '.ssh\authorized_keys'
+  $sshDir = Join-Path $env:USERPROFILE '.ssh'
+}
+`)
 
 	// 重複チェック（読み取りのみ。dry-run でも本番でも先に評価する）。
 	// 鍵 blob（type + base64）のみで比較し、コメント差異があっても同一鍵を検知する。
@@ -132,13 +215,10 @@ if (Test-Path $keyFile) {
 	// 管理者側の C:\ProgramData\ssh は OpenSSH のインストール時に継承できる ACE を明示的に持って
 	// おり、ここで (OI)(CI) を付けると、管理者個人の ACE が sshd_config など継承している中のファイルにまで広がる。
 	// 管理者側は従来どおり継承しない ACE だけを付ける。
-	dirAce := "(F)"
-	if !isAdmin {
-		dirAce = "(OI)(CI)(F)"
-	}
 	sb.WriteString("$ErrorActionPreference = 'Continue'\n")
 	sb.WriteString("$userSid = ([System.Security.Principal.WindowsIdentity]::GetCurrent()).User.Value\n")
-	sb.WriteString(fmt.Sprintf("$aclOut = & icacls $sshDir /inheritance:r /grant '*S-1-5-18:%[1]s' /grant '*S-1-5-32-544:%[1]s' /grant \"*${userSid}:%[1]s\" 2>&1\n", dirAce))
+	sb.WriteString("$dirAce = if ($isAdmin) { '(F)' } else { '(OI)(CI)(F)' }\n")
+	sb.WriteString("$aclOut = & icacls $sshDir /inheritance:r /grant \"*S-1-5-18:$dirAce\" /grant \"*S-1-5-32-544:$dirAce\" /grant \"*${userSid}:$dirAce\" 2>&1\n")
 	sb.WriteString("if ($LASTEXITCODE -ne 0) { Write-Output \"ACL_SET_FAILED_DIR|$aclOut\"; exit 1 }\n")
 	sb.WriteString("$fileAclOut = & icacls $keyFile /inheritance:r /grant '*S-1-5-18:(F)' /grant '*S-1-5-32-544:(F)' /grant \"*${userSid}:(F)\" 2>&1\n")
 	sb.WriteString("if ($LASTEXITCODE -ne 0) { Write-Output \"ACL_SET_FAILED_FILE|$fileAclOut\"; exit 1 }\n")
@@ -211,293 +291,37 @@ func printDryRunResult(output string) {
 	}
 }
 
-// keyFileTarget は鍵の配置先と判定理由を表す。
-type keyFileTarget struct {
-	isAdmin bool   // true => administrators_authorized_keys に配置
-	reason  string // 判定理由（ログ表示用）
+// targetReasons は、スクリプトが TARGET_REASON: で返す配置先の判定理由と、その表示。
+// ここに無い理由が返ったら、配置先を説明できないので失敗として扱う。
+var targetReasons = map[string][]string{
+	"standard-user":      {"=> Standard user detected"},
+	"admin-check-failed": {"=> [WARNING] Could not check the Administrators group; using the user directory"},
+	"sshd-t-admin":       {"=> User is in Administrators group", "=> administrators_authorized_keys is enabled (sshd -T)"},
+	"sshd-t-user":        {"=> User is in Administrators group", "=> sshd -T: AuthorizedKeysFile does not point to administrators_authorized_keys"},
+	"config-admin":       {"=> User is in Administrators group", "=> administrators_authorized_keys is enabled (sshd_config)"},
+	"config-other-file": {
+		"=> User is in Administrators group",
+		"=> [WARNING] Match Group administrators block exists but AuthorizedKeysFile",
+		"=>           does not point to administrators_authorized_keys",
+		"=>           Using the user directory instead",
+	},
+	"config-no-block": {
+		"=> [WARNING] User is in Administrators group but administrators_authorized_keys is disabled",
+		"=>           If 'Match Group administrators' is not set in sshd_config,",
+		"=>           user directory keys may not be used for authentication",
+	},
+	"config-unreadable": {"=> User is in Administrators group", "=> [WARNING] Could not read sshd_config; using the user directory"},
 }
 
-// effectiveAdminKeysFromSshdT は sshd -T 出力から authorizedkeysfile の実効値を解析する。
-// SSHD_T_OK マーカーより後の行を対象にし、ok=false は行が見つからなかったことを示す。
-func effectiveAdminKeysFromSshdT(output string) (isAdmin bool, ok bool) {
-	const marker = "SSHD_T_OK"
-	idx := strings.Index(output, marker)
-	if idx < 0 {
-		return false, false
-	}
-	rest := output[idx+len(marker):]
-	for _, line := range strings.Split(rest, "\n") {
-		trimmed := strings.TrimSpace(line) // CRLF 対応
-		lower := strings.ToLower(trimmed)
-		const prefix = "authorizedkeysfile "
-		if strings.HasPrefix(lower, prefix) {
-			val := strings.TrimSpace(trimmed[len(prefix):])
-			return strings.Contains(strings.ToLower(val), "administrators_authorized_keys"), true
-		}
-	}
-	return false, false
-}
-
-// nonWindowsMessageSignatures は「非 Windows ホスト」を示すメッセージ断片。
-// いずれも十分に特徴的なので出力のどこに出ても判定に使える。
-var nonWindowsMessageSignatures = []string{
-	"command not found",
-	"not recognized as",
-	"unknown command",
-	"no such file or directory",
-	"not supported on this platform",
-	"platformnotsupported",
-}
-
-// nonWindowsShellPrefixes は Unix シェルがコマンド不在を報告するときの行頭。
-// これらは**行頭一致**、または行頭が `/` の場合にかぎり**絶対パスの basename 一致**
-// でしか見ない。無条件の部分一致にすると "ssh:" や "…finish:" のような
-// 無関係な文字列が "sh:" を含むだけで非 Windows と誤判定され、graceful degradation では
-// なく「Windows ではない」と即座に中断してしまう（markerValue / hasMarkerLine と同じ方針）。
-// `env:` は入れない。PowerShell 自身の `$env:VAR` 名前空間と衝突し、
-// `Write-Output $env:SSH_CONNECTION` を含むこのツールの出力を非 Windows と誤判定し得る。
-// `env: 'powershell': No such file or directory` は message 側の断片で拾える。
-var nonWindowsShellPrefixes = []string{
-	"bash:", "sh:", "zsh:", "ksh:", "csh:", "tcsh:", "dash:", "ash:", "fish:",
-	"powershell:",
-}
-
-// hasNonWindowsShellPrefix は小文字化済みの 1 行が Unix シェルの自己申告で始まるか判定する。
-// シェルは自分の名前（`sh:`）でも絶対パス（`/bin/sh: 1: powershell: not found`）でも
-// 名乗るため、行頭が `/` のときにかぎり最初の `:` までを basename に落として照合する。
-// `/` 始まりに限定しているのは "ssh: handshake failed" のような行を巻き込まないため。
-func hasNonWindowsShellPrefix(line string) bool {
-	for _, prefix := range nonWindowsShellPrefixes {
-		if strings.HasPrefix(line, prefix) {
-			return true
-		}
-	}
-	if !strings.HasPrefix(line, "/") {
-		return false
-	}
-	colon := strings.Index(line, ":")
-	if colon <= 0 {
-		return false
-	}
-	base := path.Base(line[:colon]) + ":"
-	for _, prefix := range nonWindowsShellPrefixes {
-		if base == prefix {
-			return true
-		}
-	}
-	return false
-}
-
-// looksLikeNonWindows は PowerShell 実行エラー出力が Linux/非 Windows ホストを示すか判定する。
-func looksLikeNonWindows(output string) bool {
-	lower := strings.ToLower(output)
-	for _, sig := range nonWindowsMessageSignatures {
-		if strings.Contains(lower, sig) {
-			return true
-		}
-	}
-	for _, line := range strings.Split(lower, "\n") {
-		if hasNonWindowsShellPrefix(strings.TrimSpace(line)) {
-			return true
-		}
-	}
-	return false
-}
-
-// sshdMatchSpecFallback は SSH_CONNECTION が取得できない/不正な場合の `sshd -T -C` スペック断片。
-// 従来動作（loopback クライアント）へ安全に退避する。user= は含まない。
-const sshdMatchSpecFallback = "host=localhost,addr=127.0.0.1"
-
-// sshdMatchSpecSuffixFromOutput は runRemotePowerShell の出力から `sshd -T -C` のスペック断片
-// （user= を含まない）を生成する。PowerShell はモジュール初期化時に CLIXML プログレス
-// （"#< CLIXML" ヘッダや <Objs> XML）を出力に混入させるため、SSH_CONNECTION 形状に一致する
-// 最初の行を抽出する（effectiveAdminKeysFromSshdT と同じ「行スキャン」方針）。
-// 一致行が無ければ sshdMatchSpecFallback を返す。
-func sshdMatchSpecSuffixFromOutput(output string) string {
-	for _, line := range strings.Split(output, "\n") {
-		if suffix, ok := parseSSHConnectionSpec(strings.TrimSpace(line)); ok {
-			return suffix
-		}
-	}
-	return sshdMatchSpecFallback
-}
-
-// parseSSHConnectionSpec は単一の SSH_CONNECTION 値を検証し、`sshd -T -C` のスペック断片
-// （user= を含まない）を返す。形式不正なら ok=false。
-//
-// SSH_CONNECTION の形式は "<client_ip> <client_port> <server_ip> <server_port>"。
-//   - field[0] = client_ip   → addr / host（接続元アドレス。Match Address 評価の基準）
-//   - field[1] = client_port → 破棄（sshd -T -C に client-port キーは無い）
-//   - field[2] = server_ip   → laddr
-//   - field[3] = server_port → lport
-//
-// host も addr と同じ実 IP を設定する（loopback 偽装を避け、古い sshd の host 必須要件も満たす）。
-// 注入対策として各フィールドを IP / port 形式で検証し、1 つでも不正なら ok=false を返す。
-func parseSSHConnectionSpec(sshConnection string) (string, bool) {
-	fields := strings.Fields(sshConnection) // IPv6 もそのまま扱える
-	if len(fields) != 4 {
-		return "", false
-	}
-	clientIP, serverIP := fields[0], fields[2]
-	if net.ParseIP(clientIP) == nil || net.ParseIP(serverIP) == nil {
-		return "", false
-	}
-	serverPort, err := strconv.Atoi(fields[3])
-	if err != nil || serverPort < 1 || serverPort > 65535 {
-		return "", false
-	}
-	return fmt.Sprintf("host=%s,addr=%s,laddr=%s,lport=%d", clientIP, clientIP, serverIP, serverPort), true
-}
-
-// resolveKeyFileTarget は鍵の配置先を決定する。
-// sshd -T による Match 評価済み実効値を優先し、失敗時は sshd_config テキストパースにフォールバックする。
-// 応答が無いとき（errRemoteTimeout）はフォールバックせずに中断する。接続はもう閉じており、続けても
-// 後の処理が別のエラーで失敗して、本当の原因が見えなくなる。
-func resolveKeyFileTarget(client *ssh.Client) (keyFileTarget, error) {
-	// Step 1: Administrators グループ判定
-	fmt.Println("=> Checking Administrators group...")
-	checkScript := "$id = [System.Security.Principal.WindowsIdentity]::GetCurrent(); $principal = New-Object System.Security.Principal.WindowsPrincipal($id); $principal.IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)"
-	output, err := runRemotePowerShell(client, checkScript)
-	if errors.Is(err, errRemoteTimeout) {
-		return keyFileTarget{}, err
-	}
-	if err != nil {
-		if looksLikeNonWindows(output) {
-			return keyFileTarget{}, fmt.Errorf("remote host does not appear to be Windows; ssh-pushkey targets Windows OpenSSH servers")
-		}
-		fmt.Printf("=> Skipping admin check (error: %v)\n", err)
-		return keyFileTarget{isAdmin: false, reason: "admin check failed, deploying to user directory"}, nil
-	}
-
-	if !strings.Contains(output, "True") {
-		fmt.Println("=> Standard user detected")
-		return keyFileTarget{isAdmin: false, reason: "standard user"}, nil
-	}
-	fmt.Println("=> User is in Administrators group")
-
-	// Step 2: sshd -T で Match 評価済み実効値を取得
-	fmt.Println("=> Checking effective sshd configuration (sshd -T)...")
-
-	// 実際の接続元/先アドレスを SSH_CONNECTION から導出し、Match ルール（Match Address/Host 等）が
-	// loopback ではなく実接続に対して評価されるようにする。取得失敗時は localhost にフォールバック。
-	connOut, connErr := runRemotePowerShell(client, "Write-Output $env:SSH_CONNECTION")
-	if errors.Is(connErr, errRemoteTimeout) {
-		return keyFileTarget{}, connErr
-	}
-	specSuffix := sshdMatchSpecFallback
-	if connErr == nil {
-		specSuffix = sshdMatchSpecSuffixFromOutput(connOut)
-	}
-
-	sshdTScript := fmt.Sprintf(`
-$ErrorActionPreference = 'Stop'
-$u = $env:USERNAME
-try {
-    $out = & sshd -T -C "user=$u,%s" 2>$null
-    if ($LASTEXITCODE -eq 0) {
-        Write-Output 'SSHD_T_OK'
-        $out | Write-Output
-    } else {
-        Write-Output 'SSHD_T_FAILED'
-    }
-} catch {
-    Write-Output 'SSHD_T_FAILED'
-}`, specSuffix)
-	sshdTOut, sshdTErr := runRemotePowerShell(client, sshdTScript)
-	if errors.Is(sshdTErr, errRemoteTimeout) {
-		return keyFileTarget{}, sshdTErr
-	}
-	if sshdTErr == nil && strings.Contains(sshdTOut, "SSHD_T_OK") {
-		isAdmin, ok := effectiveAdminKeysFromSshdT(sshdTOut)
-		if ok {
-			if isAdmin {
-				fmt.Println("=> administrators_authorized_keys is enabled (sshd -T)")
-				return keyFileTarget{isAdmin: true, reason: "sshd -T: administrators_authorized_keys"}, nil
-			}
-			fmt.Println("=> sshd -T: AuthorizedKeysFile does not point to administrators_authorized_keys")
-			return keyFileTarget{isAdmin: false, reason: "sshd -T: user AuthorizedKeysFile"}, nil
-		}
-		// authorizedkeysfile 行が出力になかった場合はフォールバックへ
-	}
-
-	// Step 3: フォールバック — sshd_config テキストパース（Match Group administrators ブロック）
-	fmt.Println("=> Falling back to sshd_config parsing...")
-	sshdScript := `
-$configPath = 'C:\ProgramData\ssh\sshd_config'
-if (-not (Test-Path $configPath)) { Write-Output 'NO_CONFIG'; exit 0 }
-$lines = Get-Content $configPath
-$inMatchBlock = $false
-$foundAuthKeysFile = $false
-foreach ($line in $lines) {
-    $trimmed = $line.Trim()
-    if ($trimmed -match '(?i)^\s*Match\s+Group\s+administrators\s*(#.*)?$') {
-        $inMatchBlock = $true
-        continue
-    }
-    if ($inMatchBlock) {
-        if ($trimmed -match '(?i)^\s*Match\s') { break }
-        if ($trimmed -match '(?i)^\s*AuthorizedKeysFile\s+(.+)') {
-            $val = $Matches[1].Trim()
-            if ($val -like '*administrators_authorized_keys*') {
-                $foundAuthKeysFile = $true
-            }
-            break
-        }
-    }
-}
-if ($inMatchBlock -and $foundAuthKeysFile) {
-    Write-Output 'ADMIN_KEYS_ENABLED'
-} elseif ($inMatchBlock) {
-    Write-Output 'MATCH_BLOCK_NO_ADMIN_KEYS'
-} else {
-    Write-Output 'NO_MATCH_BLOCK'
-}`
-	configOut, configErr := runRemotePowerShell(client, sshdScript)
-	if errors.Is(configErr, errRemoteTimeout) {
-		return keyFileTarget{}, configErr
-	}
-	if configErr != nil {
-		fmt.Println("=> Skipping sshd_config check, deploying to user directory")
-		return keyFileTarget{isAdmin: false, reason: "sshd_config check failed, deploying to user directory"}, nil
-	}
-
-	if strings.Contains(configOut, "ADMIN_KEYS_ENABLED") {
-		fmt.Println("=> administrators_authorized_keys is enabled")
-		return keyFileTarget{isAdmin: true, reason: "sshd_config: administrators_authorized_keys"}, nil
-	}
-
-	if strings.Contains(configOut, "MATCH_BLOCK_NO_ADMIN_KEYS") {
-		fmt.Println("=> [WARNING] Match Group administrators block exists but AuthorizedKeysFile")
-		fmt.Println("=>           does not point to administrators_authorized_keys")
-		fmt.Println("=>           Deploying to user directory instead")
-		return keyFileTarget{isAdmin: false, reason: "sshd_config: Match block present but no admin key file"}, nil
-	}
-
-	fmt.Println("=> [WARNING] User is in Administrators group but administrators_authorized_keys is disabled")
-	fmt.Println("=>           If 'Match Group administrators' is not set in sshd_config,")
-	fmt.Println("=>           user directory keys may not be used for authentication")
-	return keyFileTarget{isAdmin: false, reason: "sshd_config: no Match Group administrators block"}, nil
-}
-
-func DeployKey(client *ssh.Client, pubKey string, dryRun bool) error {
-	target, err := resolveKeyFileTarget(client)
-	if err != nil {
-		return err
-	}
-	fmt.Printf("=> Target: %s\n", target.reason)
-
+// DeployKey は鍵を配置する（dryRun なら配置先と重複の有無だけを調べる）。ログインが 1 回で済むよう、
+// 配置先の判定から権限の設定までを 1 本のスクリプトで行う。
+func DeployKey(conn *sshConn, pubKey string, dryRun bool) error {
 	blob, err := pubKeyBlob(pubKey)
 	if err != nil {
 		return fmt.Errorf("cannot parse public key: %w", err)
 	}
 
-	if dryRun {
-		fmt.Println("=> [DRY-RUN] Previewing deployment (no changes will be made)...")
-	} else {
-		fmt.Println("=> Deploying public key...")
-	}
-	script := buildDeployScript(pubKey, blob, target.isAdmin, dryRun)
-	output, err := runRemotePowerShell(client, script)
+	output, err := conn.runPowerShell(buildDeployScript(pubKey, blob, dryRun))
 	result := strings.TrimSpace(output)
 
 	// 結果マーカーはスクリプトの最後に出すので、届いていれば処理は終わっている。その後に
@@ -507,6 +331,17 @@ func DeployKey(client *ssh.Client, pubKey string, dryRun bool) error {
 		err = nil
 	}
 
+	if hasMarkerLine(result, "NOT_WINDOWS") {
+		return errNoRemotePowerShell
+	}
+	if reason := markerValue(result, "TARGET_REASON:"); targetReasons[reason] != nil {
+		for _, line := range targetReasons[reason] {
+			fmt.Println(line)
+		}
+	} else if err == nil {
+		return fmt.Errorf("unexpected output from the remote host (target %s):\n%s", reason, result)
+	}
+
 	// exit 1 でエラーが返る場合もマーカーを優先チェック
 	switch {
 	case hasMarkerLine(result, "ACL_SET_FAILED_DIR"):
@@ -514,7 +349,7 @@ func DeployKey(client *ssh.Client, pubKey string, dryRun bool) error {
 	case hasMarkerLine(result, "ACL_SET_FAILED_FILE"):
 		return fmt.Errorf("failed to set key file ACL: %s", extractAclErrorDetail(result, "ACL_SET_FAILED_FILE"))
 	case err != nil:
-		return fmt.Errorf("key deployment failed: %w", err)
+		return err
 	case hasMarkerLine(result, "DRY_RUN_TARGET:"):
 		printDryRunResult(result)
 	case hasMarkerLine(result, "KEY_ALREADY_EXISTS:"):
@@ -522,8 +357,7 @@ func DeployKey(client *ssh.Client, pubKey string, dryRun bool) error {
 	case hasMarkerLine(result, "KEY_DEPLOYED:"):
 		fmt.Printf("=> Key deployed to %s\n", markerValue(result, "KEY_DEPLOYED:"))
 	default:
-		fmt.Printf("=> Output: %s\n", result)
+		return fmt.Errorf("unexpected output from the remote host:\n%s", result)
 	}
-
 	return nil
 }

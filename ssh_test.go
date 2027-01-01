@@ -1,398 +1,350 @@
 package main
 
 import (
+	"encoding/base64"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
-
-	"golang.org/x/crypto/ssh/knownhosts"
+	"time"
 )
 
-func TestMatchHashedHost(t *testing.T) {
-	addr := "[192.168.1.1]:22"
-	hashed := knownhosts.HashHostname(addr)
+// cmdExeMaxCommandLine は cmd.exe が受け付けるコマンドラインの上限（文字数）。
+// https://learn.microsoft.com/en-us/troubleshoot/windows-client/shell-experience/command-line-string-limitation
+const cmdExeMaxCommandLine = 8191
 
-	if !matchHashedHost(hashed, addr) {
-		t.Errorf("matchHashedHost(%q, %q) = false, want true", hashed, addr)
+// このテストの実行ファイルは、環境変数しだいで ssh や SSH_ASKPASS の代わりとしても動く。
+const (
+	fakeSSHEnv = "PUSHKEY_TEST_FAKE_SSH"
+	askpassEnv = "PUSHKEY_TEST_ASKPASS"
+)
+
+// fakeSSH は、ssh の代わりに動くときのふるまい。
+type fakeSSH struct {
+	Output string // 標準出力に返す内容
+	Exit   int
+	Hang   bool   // 出力の後、終わらずに待ち続ける
+	Record string // 受け取った引数と標準入力を書くファイル
+}
+
+type fakeSSHCall struct {
+	Args  []string
+	Stdin string
+}
+
+func TestMain(m *testing.M) {
+	if spec := os.Getenv(fakeSSHEnv); spec != "" {
+		runFakeSSH(spec)
 	}
+	if os.Getenv(askpassEnv) != "" {
+		fmt.Println(os.Getenv("SSH_TEST_PASSWORD"))
+		os.Exit(0)
+	}
+	os.Exit(m.Run())
+}
 
-	if matchHashedHost(hashed, "[10.0.0.1]:22") {
-		t.Error("matchHashedHost should not match a different address")
+func runFakeSSH(spec string) {
+	var f fakeSSH
+	if err := json.Unmarshal([]byte(spec), &f); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(99)
+	}
+	stdin, _ := io.ReadAll(os.Stdin)
+	if f.Record != "" {
+		data, _ := json.Marshal(fakeSSHCall{os.Args[1:], string(stdin)})
+		os.WriteFile(f.Record, data, 0600)
+	}
+	io.WriteString(os.Stdout, f.Output)
+	if f.Hang {
+		time.Sleep(time.Minute)
+	}
+	os.Exit(f.Exit)
+}
+
+// fakeConn は f のとおりにふるまう ssh を使う接続と、受け取った内容を読む関数を返す。
+func fakeConn(t *testing.T, f fakeSSH) (*sshConn, func() fakeSSHCall) {
+	t.Helper()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.Record = filepath.Join(t.TempDir(), "call.json")
+	spec, err := json.Marshal(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn := &sshConn{
+		path:   exe,
+		args:   sshArgs(sshOptions{dest: "user@host"}, false),
+		dest:   "user@host",
+		env:    append(os.Environ(), fakeSSHEnv+"="+string(spec)),
+		stderr: io.Discard,
+	}
+	return conn, func() fakeSSHCall {
+		t.Helper()
+		data, err := os.ReadFile(f.Record)
+		if err != nil {
+			t.Fatalf("ssh was not called: %v", err)
+		}
+		var call fakeSSHCall
+		if err := json.Unmarshal(data, &call); err != nil {
+			t.Fatal(err)
+		}
+		return call
 	}
 }
 
-func TestMatchHashedHost_InvalidFormats(t *testing.T) {
-	tests := []struct {
-		name    string
-		pattern string
-	}{
-		{"empty", ""},
-		{"plain host", "example.com"},
-		{"wrong magic", "|2|AAAA|BBBB"},
-		{"missing fields", "|1|AAAA"},
-		{"bad salt base64", "|1|!!!invalid!!!|AAAA"},
-		{"bad hash base64", "|1|AAAA|!!!invalid!!!"},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if matchHashedHost(tt.pattern, "example.com") {
-				t.Errorf("matchHashedHost(%q, ...) = true, want false", tt.pattern)
-			}
-		})
-	}
+func setRemoteTimeout(t *testing.T, d time.Duration) {
+	t.Helper()
+	prev := remoteCommandTimeout
+	remoteCommandTimeout = d
+	t.Cleanup(func() { remoteCommandTimeout = prev })
 }
 
-func TestHostMatchesAddr_PlainText(t *testing.T) {
-	if !hostMatchesAddr("example.com", "example.com") {
-		t.Error("hostMatchesAddr should match identical plain-text hosts")
-	}
-	if hostMatchesAddr("example.com", "other.com") {
-		t.Error("hostMatchesAddr should not match different plain-text hosts")
-	}
-}
+const loginLine = loginMarker + "\r\n"
 
-func TestHostMatchesAddr_Hashed(t *testing.T) {
-	addr := "example.com"
-	hashed := knownhosts.HashHostname(addr)
-
-	if !hostMatchesAddr(hashed, addr) {
-		t.Errorf("hostMatchesAddr(%q, %q) = false, want true", hashed, addr)
+// スクリプトの長さに関わらずコマンドラインは短いまま変わらず、本体は標準入力で欠けずに届くこと。
+func TestRunPowerShell_SendsScriptOverStdin(t *testing.T) {
+	// RSA 16384（ssh-keygen の上限）の公開鍵は base64 で約 2,750 文字。
+	longKey := "ssh-rsa " + strings.Repeat("A", 2800)
+	scripts := map[string]string{
+		"short":        "Write-Output 'x'",
+		"non-ascii":    "Write-Output '鍵のコメント'",
+		"longest key":  buildDeployScript(longKey+" user@host", longKey, false),
+		"longer 100KB": "# " + strings.Repeat("x", 100_000),
 	}
-	if hostMatchesAddr(hashed, "other.com") {
-		t.Error("hostMatchesAddr should not match a different address against hashed entry")
-	}
-}
-
-func TestShouldRetryWithoutHostKeyAlgorithms(t *testing.T) {
-	tests := []struct {
-		name string
-		err  error
-		want bool
-	}{
-		{
-			name: "nil error",
-			err:  nil,
-			want: false,
-		},
-		{
-			name: "no common algorithm for host key",
-			err:  errors.New("ssh: no common algorithm for host key; client offered: [ssh-ed25519], server offered: [ecdsa-sha2-nistp384]"),
-			want: true,
-		},
-		{
-			name: "no common algorithm uppercase",
-			err:  errors.New("ssh: handshake failed: SSH: NO COMMON ALGORITHM FOR HOST KEY"),
-			want: true,
-		},
-		{
-			name: "authentication failure should not retry",
-			err:  errors.New("ssh: handshake failed: ssh: unable to authenticate, attempted methods [password], no supported methods remain"),
-			want: false,
-		},
-		{
-			name: "connection refused should not retry",
-			err:  errors.New("dial tcp 192.168.1.1:22: connect: connection refused"),
-			want: false,
-		},
-		{
-			name: "host key changed should not retry",
-			err:  errors.New("ssh: host key mismatch"),
-			want: false,
-		},
-		{
-			name: "no common algorithm for kex (not host key) should not retry",
-			err:  errors.New("ssh: no common algorithm for key exchange"),
-			want: false,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if got := shouldRetryWithoutHostKeyAlgorithms(tt.err); got != tt.want {
-				t.Errorf("shouldRetryWithoutHostKeyAlgorithms(%v) = %v, want %v", tt.err, got, tt.want)
-			}
-		})
-	}
-}
-
-func TestAppendKnownHostsLine(t *testing.T) {
-	cases := []struct {
-		name    string
-		initial string // ファイル初期内容（"" は存在するが空のファイル）
-		want    string
-	}{
-		{
-			name:    "existing file without trailing newline gets a separator",
-			initial: "host1 ssh-ed25519 AAAA",
-			want:    "host1 ssh-ed25519 AAAA\nhost2 ssh-ed25519 BBBB\n",
-		},
-		{
-			name:    "existing file with trailing newline is not double-spaced",
-			initial: "host1 ssh-ed25519 AAAA\n",
-			want:    "host1 ssh-ed25519 AAAA\nhost2 ssh-ed25519 BBBB\n",
-		},
-		{
-			name:    "empty file gets no leading newline",
-			initial: "",
-			want:    "host2 ssh-ed25519 BBBB\n",
-		},
-	}
-	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			path := filepath.Join(t.TempDir(), "known_hosts")
-			if err := os.WriteFile(path, []byte(c.initial), 0600); err != nil {
-				t.Fatalf("WriteFile: %v", err)
-			}
-			if err := appendKnownHostsLine(path, "host2 ssh-ed25519 BBBB"); err != nil {
-				t.Fatalf("appendKnownHostsLine: %v", err)
-			}
-			got, err := os.ReadFile(path)
+	commands := map[string]bool{}
+	for name, script := range scripts {
+		t.Run(name, func(t *testing.T) {
+			conn, call := fakeConn(t, fakeSSH{Output: loginLine + "KEY_DEPLOYED:x\r\n"})
+			out, err := conn.runPowerShell(script)
 			if err != nil {
-				t.Fatalf("ReadFile: %v", err)
+				t.Fatalf("runPowerShell: %v", err)
 			}
-			if string(got) != c.want {
-				t.Errorf("content = %q, want %q", got, c.want)
+			if !hasMarkerLine(out, "KEY_DEPLOYED:") {
+				t.Errorf("remote output was not returned: %q", out)
+			}
+
+			got := call()
+			command := got.Args[len(got.Args)-1]
+			commands[command] = true
+			if want := []string{"--", "user@host"}; !slices.Equal(got.Args[len(got.Args)-3:len(got.Args)-1], want) {
+				t.Errorf("args = %q, want the command right after %q", got.Args, want)
+			}
+			// sshd は `"c:\windows\system32\cmd.exe" /c "<command>"` の形で起動するので、その分の余裕を見る。
+			if limit := cmdExeMaxCommandLine - 200; len(command) > limit {
+				t.Errorf("command line is %d chars, want <= %d", len(command), limit)
+			}
+
+			line, ok := strings.CutSuffix(got.Stdin, ".\n")
+			if !ok || strings.ContainsAny(line, "\r\n.") {
+				t.Fatalf("stdin must be exactly one line ending in %q", ".")
+			}
+			decoded, err := base64.StdEncoding.DecodeString(line)
+			if err != nil {
+				t.Fatalf("decode stdin: %v", err)
+			}
+			if string(decoded) != script {
+				t.Errorf("script did not survive the round trip")
 			}
 		})
 	}
-}
-
-func TestAtomicWriteFile_CreatesAndOverwrites(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "known_hosts")
-
-	// 新規作成
-	if err := atomicWriteFile(path, []byte("first\n"), 0600); err != nil {
-		t.Fatalf("atomicWriteFile (create): %v", err)
-	}
-	got, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatalf("ReadFile: %v", err)
-	}
-	if string(got) != "first\n" {
-		t.Errorf("content = %q, want %q", got, "first\n")
-	}
-
-	// 上書き（rename で置換）
-	if err := atomicWriteFile(path, []byte("second\n"), 0600); err != nil {
-		t.Fatalf("atomicWriteFile (overwrite): %v", err)
-	}
-	got, err = os.ReadFile(path)
-	if err != nil {
-		t.Fatalf("ReadFile: %v", err)
-	}
-	if string(got) != "second\n" {
-		t.Errorf("content = %q, want %q", got, "second\n")
-	}
-
-	// temp ファイルが残っていないこと
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		t.Fatalf("ReadDir: %v", err)
-	}
-	if len(entries) != 1 || entries[0].Name() != "known_hosts" {
-		var names []string
-		for _, e := range entries {
-			names = append(names, e.Name())
-		}
-		t.Errorf("expected only known_hosts to remain, got %v", names)
+	if len(commands) != 1 {
+		t.Errorf("command line must not depend on the script, got %d variants", len(commands))
 	}
 }
 
-func TestHostPatternMatch(t *testing.T) {
-	tests := []struct {
-		pattern string
-		addr    string
-		want    bool
-	}{
-		{"example.com", "example.com", true},
-		{"example.com", "other.com", false},
-		{"*", "anything", true},
-		{"*.example.com", "win.example.com", true},
-		{"*.example.com", "example.com", false},
-		{"192.168.1.*", "192.168.1.10", true},
-		{"192.168.1.*", "192.168.2.10", false},
-		{"192.168.?.10", "192.168.1.10", true},
-		{"192.168.?.10", "192.168.10.10", false},
-		{"[192.168.1.*]:2222", "[192.168.1.10]:2222", true},
-		{"[192.168.1.*]:2222", "[192.168.1.10]:22", false},
-		{"a*b*c", "axxbyyc", true},
-		{"a*b*c", "axxbyy", false},
-		{"", "", true},
-		{"", "x", false},
-		{"*", "", true},
-		// OpenSSH の match_hostname() はホスト名とパターンの両方を lowercase してから
-		// 照合する。大小を区別すると `*.Example.COM` のようなパターン行を取りこぼす。
-		{"*.Example.COM", "win.example.com", true},
-		{"*.example.com", "WIN.EXAMPLE.COM", true},
-		{"EXAMPLE.com", "example.COM", true},
-		{"WIN.example.com", "lose.example.com", false},
-	}
-	for _, tt := range tests {
-		if got := hostPatternMatch(tt.pattern, tt.addr); got != tt.want {
-			t.Errorf("hostPatternMatch(%q, %q) = %v, want %v", tt.pattern, tt.addr, got, tt.want)
-		}
-	}
-}
-
-func TestKnownHostsLineMatchesAddr(t *testing.T) {
-	hashed := knownhosts.HashHostname("secret.example.com")
+// ssh の終わり方から、接続・ログインの失敗、PowerShell が無いホスト、スクリプトの失敗を見分けること。
+func TestRunPowerShell_ClassifiesExit(t *testing.T) {
 	tests := []struct {
 		name      string
-		hostField string
-		addr      string
-		want      bool
+		ssh       fakeSSH
+		want      error  // nil かつ wantText も空なら成功
+		wantText  string // エラー文に含まれる文字列
+		wantLogin bool
 	}{
-		{"exact", "example.com", "example.com", true},
-		{"wildcard", "192.168.1.*", "192.168.1.10", true},
-		{"wildcard no match", "192.168.1.*", "10.0.0.1", false},
-		{"comma list", "a.example.com,192.168.1.*", "192.168.1.10", true},
-		{"negation vetoes wildcard", "192.168.1.*,!192.168.1.10", "192.168.1.10", false},
-		{"negation before positive still vetoes", "!192.168.1.10,192.168.1.*", "192.168.1.10", false},
-		{"negation of other host", "192.168.1.*,!192.168.1.11", "192.168.1.10", true},
-		{"hashed", hashed, "secret.example.com", true},
-		{"hashed other addr", hashed, "other.example.com", false},
-		// 否定も大小を区別しない。区別すると `!WIN.example.com` が
-		// win.example.com を除外できず、パターン行が誤って適用される。
-		{"negation folds case", "*.example.com,!WIN.example.com", "win.example.com", false},
-		{"negation folds case on addr", "*.example.com,!win.example.com", "WIN.example.com", false},
-		// ハッシュ化エントリは HMAC がバイト厳密なので畳まない（畳むと照合が壊れる）。
-		{"hashed is not case folded", hashed, "SECRET.example.com", false},
+		{"success", fakeSSH{Output: loginLine + "OK\r\n"}, nil, "", true},
+		{"login failed", fakeSSH{Exit: 255}, errSSHFailed, "", false},
+		{"no powershell", fakeSSH{Exit: 127}, errNoRemotePowerShell, "", false},
+		{"forced command", fakeSSH{Output: "welcome\r\n"}, errNoRemotePowerShell, "", false},
+		{"script failed", fakeSSH{Output: loginLine + "ACL|x\r\n", Exit: 1}, nil, "remote script failed", true},
+		{"connection lost", fakeSSH{Output: loginLine, Exit: 255}, nil, "connection was lost", true},
+		// 目印が行頭に無ければ、ログイン済みとみなさない（バナーなどに同じ文字列があっても）。
+		{"marker in the middle of a line", fakeSSH{Output: "x " + loginLine}, errNoRemotePowerShell, "", false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := knownHostsLineMatchesAddr(tt.hostField, tt.addr); got != tt.want {
-				t.Errorf("knownHostsLineMatchesAddr(%q, %q) = %v, want %v", tt.hostField, tt.addr, got, tt.want)
+			conn, _ := fakeConn(t, tt.ssh)
+			logins := 0
+			conn.onLogin = func() { logins++ }
+			out, err := conn.runPowerShell("x")
+			switch {
+			case tt.want != nil && !errors.Is(err, tt.want):
+				t.Errorf("err = %v, want %v", err, tt.want)
+			case tt.wantText != "" && (err == nil || !strings.Contains(err.Error(), tt.wantText)):
+				t.Errorf("err = %v, want it to contain %q", err, tt.wantText)
+			case tt.want == nil && tt.wantText == "" && err != nil:
+				t.Errorf("err = %v, want success", err)
+			}
+			if out != tt.ssh.Output {
+				t.Errorf("output = %q, want %q (returned together with any error)", out, tt.ssh.Output)
+			}
+			if want := map[bool]int{true: 1, false: 0}[tt.wantLogin]; logins != want {
+				t.Errorf("onLogin was called %d times, want %d", logins, want)
 			}
 		})
 	}
 }
 
-// TestHostMatchesAddr_IgnoresWildcards は削除経路（replaceHostKeyInKnownHosts）が使う
-// hostMatchesAddr がワイルドカードを展開しないことを固定する。展開してしまうと
-// `192.168.1.*` の 1 行を消したときに他ホストの鍵も巻き添えで消える。
-func TestHostMatchesAddr_IgnoresWildcards(t *testing.T) {
-	if hostMatchesAddr("192.168.1.*", "192.168.1.10") {
-		t.Error("hostMatchesAddr must not expand wildcards (deletion path would remove other hosts)")
-	}
-}
+// 上限は、ログインが済んでから数えること。パスワードを入力している間に打ち切ってはいけない。
+func TestRunPowerShell_TimeoutStartsAfterLogin(t *testing.T) {
+	setRemoteTimeout(t, 300*time.Millisecond)
 
-func TestHostKeyAlgorithmsFromKnownHosts(t *testing.T) {
-	const (
-		rsaKey = "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQDdummy"
-		edKey  = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIdummy"
-	)
-	write := func(t *testing.T, content string) string {
-		t.Helper()
-		path := filepath.Join(t.TempDir(), "known_hosts")
-		if err := os.WriteFile(path, []byte(content), 0600); err != nil {
-			t.Fatalf("write known_hosts: %v", err)
+	t.Run("after login", func(t *testing.T) {
+		conn, _ := fakeConn(t, fakeSSH{Output: loginLine + "PARTIAL\r\n", Hang: true})
+		start := time.Now()
+		out, err := conn.runPowerShell("x")
+		if !errors.Is(err, errRemoteTimeout) {
+			t.Errorf("err = %v, want errRemoteTimeout", err)
 		}
-		return path
-	}
-
-	t.Run("wildcard entry is honored", func(t *testing.T) {
-		path := write(t, "192.168.1.* "+edKey+"\n")
-		got := hostKeyAlgorithmsFromKnownHosts(path, "192.168.1.10")
-		if len(got) != 1 || got[0] != "ssh-ed25519" {
-			t.Errorf("got %v, want [ssh-ed25519]", got)
+		if !hasMarkerLine(out, "PARTIAL") {
+			t.Errorf("output received before the timeout must be returned, got %q", out)
+		}
+		if d := time.Since(start); d > 10*time.Second {
+			t.Errorf("took %v", d)
 		}
 	})
-
-	t.Run("wildcard and exact entries are combined", func(t *testing.T) {
-		path := write(t, "192.168.1.* "+edKey+"\n192.168.1.10 "+rsaKey+"\n")
-		got := hostKeyAlgorithmsFromKnownHosts(path, "192.168.1.10")
-		want := []string{"ssh-ed25519", "rsa-sha2-512", "rsa-sha2-256", "ssh-rsa"}
-		if !slices.Equal(got, want) {
-			t.Errorf("got %v, want %v", got, want)
+	t.Run("before login", func(t *testing.T) {
+		conn, _ := fakeConn(t, fakeSSH{Hang: true})
+		done := make(chan struct{})
+		go func() { conn.runPowerShell("x"); close(done) }()
+		select {
+		case <-done:
+			t.Error("ssh was stopped while waiting for the user to log in")
+		case <-time.After(4 * remoteCommandTimeout):
 		}
-	})
-
-	t.Run("ssh-rsa key type expands to SHA-2 signature algorithms", func(t *testing.T) {
-		// RFC 8332 §3: rsa-sha2-* でも公開鍵形式は ssh-rsa。SHA-1 を無効にしたサーバと
-		// 交渉できるよう SHA-2 を優先し、古いサーバ向けに ssh-rsa も残す。
-		path := write(t, "192.168.1.10 "+rsaKey+"\n")
-		got := hostKeyAlgorithmsFromKnownHosts(path, "192.168.1.10")
-		want := []string{"rsa-sha2-512", "rsa-sha2-256", "ssh-rsa"}
-		if !slices.Equal(got, want) {
-			t.Errorf("got %v, want %v", got, want)
+		// 待っている ssh を、Ctrl+C と同じ経路で終わらせる。
+		self, _ := os.FindProcess(os.Getpid())
+		if err := self.Signal(os.Interrupt); err != nil {
+			t.Skipf("cannot send an interrupt on this OS: %v", err)
 		}
-	})
-
-	t.Run("duplicate key types are deduplicated", func(t *testing.T) {
-		path := write(t, "192.168.1.* "+rsaKey+"\n192.168.1.10 "+rsaKey+"\n192.168.1.10 "+edKey+"\n")
-		got := hostKeyAlgorithmsFromKnownHosts(path, "192.168.1.10")
-		want := []string{"rsa-sha2-512", "rsa-sha2-256", "ssh-rsa", "ssh-ed25519"}
-		if !slices.Equal(got, want) {
-			t.Errorf("got %v, want %v", got, want)
-		}
-	})
-
-	t.Run("negated host is excluded", func(t *testing.T) {
-		path := write(t, "192.168.1.*,!192.168.1.10 "+edKey+"\n")
-		if got := hostKeyAlgorithmsFromKnownHosts(path, "192.168.1.10"); got != nil {
-			t.Errorf("got %v, want nil", got)
-		}
-	})
-
-	t.Run("marker lines are skipped", func(t *testing.T) {
-		// @cert-authority が持つのは CA 鍵の種別。制限リストに混ぜると証明書ホストを壊すため、
-		// マーカー行しか無いホストは nil（＝制限なし）にフォールバックする。
-		path := write(t, "@cert-authority *.example.com "+rsaKey+"\n@revoked win.example.com "+edKey+"\n")
-		if got := hostKeyAlgorithmsFromKnownHosts(path, "win.example.com"); got != nil {
-			t.Errorf("got %v, want nil", got)
-		}
-	})
-
-	t.Run("unknown host yields nil", func(t *testing.T) {
-		path := write(t, "10.0.0.1 "+edKey+"\n")
-		if got := hostKeyAlgorithmsFromKnownHosts(path, "192.168.1.10"); got != nil {
-			t.Errorf("got %v, want nil", got)
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+			t.Error("ssh was not stopped after an interrupt")
 		}
 	})
 }
 
-func TestSSHAddr(t *testing.T) {
-	cases := []struct {
-		host       string
-		port       int
-		wantDial   string
-		wantKnownH string // knownhosts.Normalize の結果（known_hosts の照合・追記に使う形）
+func TestSSHArgs(t *testing.T) {
+	join := func(o sshOptions, batch bool) string { return " " + strings.Join(sshArgs(o, batch), " ") + " " }
+
+	plain := join(sshOptions{dest: "myserver"}, false)
+	if !strings.HasSuffix(plain, " -- myserver ") {
+		t.Errorf("destination must come last, after --: %q", plain)
+	}
+	for _, unwanted := range []string{" -p ", "StrictHostKeyChecking", "KnownHosts", "BatchMode"} {
+		if strings.Contains(plain, unwanted) {
+			t.Errorf("%q must be left to ssh_config by default: %q", unwanted, plain)
+		}
+	}
+
+	full := join(sshOptions{dest: "u@h", port: 2222, insecure: true,
+		options: []string{"IdentityFile=~/.ssh/old", "BatchMode=no", "RemoteCommand=evil"}}, true)
+	// ssh は最初の値を使う。必須の指定 → 利用者の -o → 既定値の順を守ること。
+	order := []string{"RemoteCommand=none", " -p 2222 ", "IdentityFile=~/.ssh/old", "BatchMode=no", "RemoteCommand=evil",
+		"StrictHostKeyChecking=no", "UserKnownHostsFile=/dev/null", "GlobalKnownHostsFile=/dev/null", "BatchMode=yes", " -- u@h "}
+	pos := -1
+	for _, s := range order {
+		i := strings.Index(full, s)
+		if i <= pos {
+			t.Errorf("%q is missing or out of order in %q", s, full)
+		}
+		pos = i
+	}
+}
+
+func TestParseDestination(t *testing.T) {
+	tests := []struct {
+		in, want string // want が空ならエラー
 	}{
-		{"192.168.1.10", 22, "192.168.1.10:22", "192.168.1.10"},
-		{"192.168.1.10", 2222, "192.168.1.10:2222", "[192.168.1.10]:2222"},
-		{"win.example.com", 22, "win.example.com:22", "win.example.com"},
-		{"win.example.com", 2222, "win.example.com:2222", "[win.example.com]:2222"},
-		{"::1", 22, "[::1]:22", "::1"},
-		{"::1", 2222, "[::1]:2222", "[::1]:2222"},
-		{"2001:db8::10", 22, "[2001:db8::10]:22", "2001:db8::10"},
+		{"admin@host", "admin@host"},
+		{"myserver", "myserver"},
+		{"admin@192.168.1.10", "admin@192.168.1.10"},
+		{"admin@::1", "admin@::1"},
+		{"admin@[::1]", "admin@::1"},
+		{"[fe80::1%eth0]", "fe80::1%eth0"},
+		{"user@example.com@host", "user@example.com@host"},
+		{`CORP\admin@host`, `CORP\admin@host`},
+		{"", ""},
+		{"user@", ""},
+		{"@host", ""},
 	}
-	for _, c := range cases {
-		got := sshAddr(c.host, c.port)
-		if got != c.wantDial {
-			t.Errorf("sshAddr(%q, %d) = %q, want %q", c.host, c.port, got, c.wantDial)
-		}
-		if n := knownhosts.Normalize(got); n != c.wantKnownH {
-			t.Errorf("Normalize(sshAddr(%q, %d)) = %q, want %q", c.host, c.port, n, c.wantKnownH)
+	for _, tt := range tests {
+		got, err := parseDestination(tt.in)
+		if got != tt.want || (err != nil) != (tt.want == "") {
+			t.Errorf("parseDestination(%q) = %q, %v; want %q", tt.in, got, err, tt.want)
 		}
 	}
 }
 
-func TestHostKeyAlgorithmsFromKnownHosts_IPv6(t *testing.T) {
-	const edKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIdummy"
-	const rsaKey = "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQDdummy"
-	path := filepath.Join(t.TempDir(), "known_hosts")
-	content := "::1 " + edKey + "\n[::1]:2222 " + rsaKey + "\n"
-	if err := os.WriteFile(path, []byte(content), 0600); err != nil {
-		t.Fatalf("write known_hosts: %v", err)
+// 起動部が守るべき条件。どれも、欠けると実機でだけ、しかも時々しか失敗しない。
+func TestPowerShellBootstrap_Invariants(t *testing.T) {
+	if !strings.Contains(powerShellCommandPrefix, "-InputFormat None ") {
+		t.Error("PowerShell itself must not read stdin")
 	}
+	if !strings.HasPrefix(powerShellBootstrap, "$ProgressPreference = 'SilentlyContinue'\n") {
+		t.Error("bootstrap must silence progress output before anything else")
+	}
+	read := strings.Index(powerShellBootstrap, "[Console]::In.ReadLine()")
+	if read < 0 {
+		t.Error("bootstrap must read a single line")
+	}
+	if login := strings.Index(powerShellBootstrap, loginMarker); login < 0 || login > read {
+		t.Error("bootstrap must report the login before it waits for the script")
+	}
+	for _, s := range []string{"ReadToEnd", "$input"} {
+		if strings.Contains(powerShellBootstrap, s) {
+			t.Errorf("bootstrap must not wait for EOF, found %q", s)
+		}
+	}
+	lines := strings.Split(powerShellBootstrap, "\n")
+	last := lines[len(lines)-1]
+	// 成否はスクリプトブロックの中の $? で決め、例外でも catch から exit すること。
+	if !strings.HasPrefix(last, "try { ") || !strings.Contains(last, "`nexit [int](-not `$?)") || !strings.HasSuffix(last, "exit 1 }") {
+		t.Errorf("bootstrap must exit explicitly on every path, last line = %q", last)
+	}
+}
 
-	if got := hostKeyAlgorithmsFromKnownHosts(path, knownhosts.Normalize(sshAddr("::1", 22))); len(got) != 1 || got[0] != "ssh-ed25519" {
-		t.Errorf("port 22: got %v, want [ssh-ed25519]", got)
+// findPowerShell は手元の PowerShell を返す。Windows PowerShell 5.1 を優先する（リモートで使うため）。
+func findPowerShell(t *testing.T) string {
+	t.Helper()
+	for _, name := range []string{"powershell", "powershell.exe", "pwsh"} {
+		if p, err := exec.LookPath(name); err == nil {
+			return p
+		}
 	}
-	if got := hostKeyAlgorithmsFromKnownHosts(path, knownhosts.Normalize(sshAddr("::1", 2222))); !slices.Equal(got, []string{"rsa-sha2-512", "rsa-sha2-256", "ssh-rsa"}) {
-		t.Errorf("port 2222: got %v, want [rsa-sha2-512 rsa-sha2-256 ssh-rsa]", got)
+	// GitHub Actions の実行環境には pwsh がある。見つからないのに飛ばすと、判定部分が
+	// どこでも検証されないまま通ってしまう。
+	if os.Getenv("GITHUB_ACTIONS") != "" {
+		t.Fatal("PowerShell is required in GitHub Actions")
 	}
+	t.Skip("no PowerShell on this machine")
+	return ""
+}
+
+// runLocalPowerShell は、リモートと同じ起動部と標準入力でスクリプトを手元で動かす。
+func runLocalPowerShell(t *testing.T, script string) (string, error) {
+	t.Helper()
+	args := strings.Fields(powerShellCommandPrefix + encodePowerShellCommand(powerShellBootstrap))[1:]
+	cmd := exec.Command(findPowerShell(t), args...)
+	cmd.Stdin = strings.NewReader(powerShellStdin(script))
+	out, err := cmd.Output()
+	return strings.ReplaceAll(string(out), "\r\n", "\n"), err
 }

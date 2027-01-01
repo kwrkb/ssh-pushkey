@@ -279,162 +279,27 @@ func TestPubKeyBlob_Invalid(t *testing.T) {
 	}
 }
 
-// fakeGetter は ssh_config 解決をテストするためのマップバックト getter。
-// キーは "alias|Keyword"。未登録は "" を返す。
-func fakeGetter(m map[string]string) sshConfigGetter {
-	return func(alias, key string) (string, error) {
-		return m[alias+"|"+key], nil
-	}
-}
-
-func TestSplitUserHost(t *testing.T) {
-	cases := []struct {
-		in       string
-		wantUser string
-		wantHost string
+func TestLoginHint(t *testing.T) {
+	tests := []struct {
+		err  error
+		dest string
+		want bool
 	}{
-		{"admin@host", "admin", "host"},
-		{"host", "", "host"},
-		{"user@1.2.3.4", "user", "1.2.3.4"},
-		{"@host", "", "host"},
-		{"user@", "user", ""},
+		{errSSHFailed, `CORP\admin@host`, true},
+		{errSSHFailed, "admin@host", false},
+		{errSSHFailed, "myserver", false},
+		{errRemoteTimeout, `CORP\admin@host`, false},
 	}
-	for _, c := range cases {
-		u, h := splitUserHost(c.in)
-		if u != c.wantUser || h != c.wantHost {
-			t.Errorf("splitUserHost(%q) = (%q,%q), want (%q,%q)", c.in, u, h, c.wantUser, c.wantHost)
+	for _, tt := range tests {
+		got := loginHint(tt.err, &sshConn{dest: tt.dest})
+		if (got != "") != tt.want {
+			t.Errorf("loginHint(%v, %q) = %q, want a hint: %v", tt.err, tt.dest, got, tt.want)
+		}
+		if tt.want && !strings.Contains(got, `User CORP\admin`) {
+			t.Errorf("hint does not show the User line: %q", got)
 		}
 	}
-}
-
-func TestResolveConnection(t *testing.T) {
-	empty := fakeGetter(nil)
-
-	t.Run("backward compat: user@host, no config -> identical to legacy", func(t *testing.T) {
-		u, h, p, err := resolveConnection(empty, "admin@192.168.1.10", 22, false)
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		if u != "admin" || h != "192.168.1.10" || p != 22 {
-			t.Errorf("got (%q,%q,%d), want (admin,192.168.1.10,22)", u, h, p)
-		}
-	})
-
-	t.Run("IPv6 literal: bare and bracketed forms resolve to the bare address", func(t *testing.T) {
-		for _, target := range []string{"admin@::1", "admin@[::1]", "admin@[fe80::1%eth0]"} {
-			_, h, _, err := resolveConnection(empty, target, 22, false)
-			if err != nil {
-				t.Fatalf("%s: unexpected error: %v", target, err)
-			}
-			want := strings.TrimSuffix(strings.TrimPrefix(target[len("admin@"):], "["), "]")
-			if h != want {
-				t.Errorf("%s: host = %q, want %q", target, h, want)
-			}
-		}
-	})
-
-	t.Run("bracketed IPv6 HostName from config is unwrapped", func(t *testing.T) {
-		get := fakeGetter(map[string]string{
-			"v6box|HostName": "[2001:db8::10]",
-			"v6box|User":     "admin",
-		})
-		_, h, _, err := resolveConnection(get, "v6box", 22, false)
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		if h != "2001:db8::10" {
-			t.Errorf("host = %q, want 2001:db8::10", h)
-		}
-	})
-
-	t.Run("host-only with no config and no user -> error", func(t *testing.T) {
-		_, _, _, err := resolveConnection(empty, "myserver", 22, false)
-		if err == nil {
-			t.Error("expected error when no user can be resolved")
-		}
-	})
-
-	t.Run("alias resolves HostName/User/Port from config", func(t *testing.T) {
-		get := fakeGetter(map[string]string{
-			"myserver|HostName": "10.0.0.5",
-			"myserver|User":     "admin",
-			"myserver|Port":     "2222",
-		})
-		u, h, p, err := resolveConnection(get, "myserver", 22, false)
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		if u != "admin" || h != "10.0.0.5" || p != 2222 {
-			t.Errorf("got (%q,%q,%d), want (admin,10.0.0.5,2222)", u, h, p)
-		}
-	})
-
-	t.Run("explicit user@ overrides config User", func(t *testing.T) {
-		get := fakeGetter(map[string]string{"myserver|User": "configuser"})
-		u, _, _, err := resolveConnection(get, "cliuser@myserver", 22, false)
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		if u != "cliuser" {
-			t.Errorf("user = %q, want cliuser (explicit user@ must win)", u)
-		}
-	})
-
-	t.Run("config Port used when -p not explicit", func(t *testing.T) {
-		get := fakeGetter(map[string]string{"myserver|User": "admin", "myserver|Port": "2222"})
-		_, _, p, err := resolveConnection(get, "myserver", 22, false)
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		if p != 2222 {
-			t.Errorf("port = %d, want 2222 (config Port should apply)", p)
-		}
-	})
-
-	t.Run("explicit -p overrides config Port", func(t *testing.T) {
-		get := fakeGetter(map[string]string{"myserver|User": "admin", "myserver|Port": "2222"})
-		_, _, p, err := resolveConnection(get, "myserver", 2020, true)
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		if p != 2020 {
-			t.Errorf("port = %d, want 2020 (explicit -p must win)", p)
-		}
-	})
-
-	t.Run("invalid config Port is ignored, falls back to default", func(t *testing.T) {
-		get := fakeGetter(map[string]string{"myserver|User": "admin", "myserver|Port": "notanumber"})
-		_, _, p, err := resolveConnection(get, "myserver", 22, false)
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		if p != 22 {
-			t.Errorf("port = %d, want 22 (invalid Port should fall back)", p)
-		}
-	})
-
-	t.Run("config Port applies to plain user@host (Host * block) when -p absent", func(t *testing.T) {
-		// 意図的挙動の固定: ssh_config は alias だけでなく任意の一致 Host パターン
-		// （例 `Host *`）にも適用される。明示 user@ は維持しつつ、-p 不在なら config Port が効く。
-		wildcard := func(alias, key string) (string, error) {
-			if key == "Port" {
-				return "2200", nil
-			}
-			return "", nil
-		}
-		u, h, p, err := resolveConnection(wildcard, "admin@1.2.3.4", 22, false)
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		if u != "admin" || h != "1.2.3.4" || p != 2200 {
-			t.Errorf("got (%q,%q,%d), want (admin,1.2.3.4,2200)", u, h, p)
-		}
-	})
-
-	t.Run("empty target -> error", func(t *testing.T) {
-		_, _, _, err := resolveConnection(empty, "", 22, false)
-		if err == nil {
-			t.Error("expected error for empty target")
-		}
-	})
+	if got := loginHint(errSSHFailed, &sshConn{dest: "admin@host", batch: true}); !strings.Contains(got, "not a terminal") {
+		t.Errorf("no hint for a run without a terminal: %q", got)
+	}
 }

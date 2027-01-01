@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking:** connecting and logging in are now done by the OpenSSH client (`ssh`), which must be on your `PATH`. The built-in SSH client, which supported password authentication only, is gone. If you cannot install `ssh`, stay on v1.9.5.
+- **Breaking:** when the host key has changed, `ssh` refuses to connect, and the tool no longer offers to update `known_hosts`. Remove the old key with `ssh-keygen -R <host>` once you know the change is legitimate.
+- **Breaking:** without `user@` and without a `User` in `~/.ssh/config`, `ssh` uses your local user name. This used to be an error.
+- The whole deployment now runs as one script over one connection, instead of up to five in a row.
+- The 3-minute limit for an unresponsive host now starts after login, so it does not run out while you type a password.
+- The tool now exits with an error when the host returns neither a result nor an error. It used to print the output and report success.
+
+### Added
+
+- Servers that only accept public keys are now supported: log in with a key you already have, and add a new one. Everything `ssh` supports applies, including ssh-agent, FIDO2 keys, `ProxyJump`, `Match` and multi-factor prompts.
+- `-o <option>` passes an option to `ssh`, for example `-o IdentityFile=~/.ssh/old`. It can be repeated.
+
 ## [1.9.5] - 2027-01-02
 
 ### Security

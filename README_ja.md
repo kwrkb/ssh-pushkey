@@ -4,7 +4,7 @@
 
 Windows OpenSSH サーバー向けの `ssh-copy-id` 代替ツール。
 
-パスワード認証で接続し、公開鍵を自動配置する。Windows 特有の罠（BOM、Admin 分岐、ACL）をすべて処理する。`.ssh` ディレクトリと鍵ファイルの両方に Well-known SID を使った言語非依存の ACL を設定する。
+普段の `ssh` コマンドでログインし、公開鍵を自動配置する。既存の鍵、ssh-agent、パスワード、`ProxyJump` など、`ssh` で使えるログイン方法はそのまま使える。Windows 特有の罠（BOM、Admin 分岐、ACL）をすべて処理する。`.ssh` ディレクトリと鍵ファイルの両方に Well-known SID を使った言語非依存の ACL を設定する。
 
 ## デモ
 
@@ -29,28 +29,31 @@ go install github.com/kwrkb/ssh-pushkey@latest
 
 [GitLab Releases](https://gitlab.com/kwrkb/ssh-pushkey/-/releases) はミラー。同じプラットフォーム構成をビルドしているが、生バイナリのみで checksums ファイルは無い。特に理由が無ければ GitHub を使う。
 
+### 必要なもの
+
+ssh-pushkey v2 は OpenSSH クライアント（`ssh`）を呼び出すので、`PATH` に `ssh` が必要。Linux と macOS には標準で入っている。Windows 10/11 では **設定 > システム > オプション機能 > OpenSSH クライアント** から追加できる。入れられない環境では [v1.9.5](https://github.com/kwrkb/ssh-pushkey/releases/tag/v1.9.5) を使う（SSH 接続を内蔵しているが、パスワード認証だけに対応）。
+
 ## 使い方
 
 ```bash
 ssh-pushkey user@host
 ```
 
-パスワードを入力すれば、あとは全自動。
+普段の `ssh` と同じようにログインすれば、あとは全自動。ログインは 1 回で済む。
 
 ### SSH config（`~/.ssh/config`）
 
-`<host>` には `~/.ssh/config` の `Host` エイリアスを指定できる。一致するブロックから
-`HostName` / `User` / `Port` を解決する:
+設定は `ssh` が読むので、`Host` エイリアス、`User`、`Port`、`IdentityFile`、`ProxyJump`、`Match` がすべて効く:
 
 ```bash
-ssh-pushkey myserver        # ~/.ssh/config から User/HostName/Port を解決
+ssh-pushkey myserver        # ~/.ssh/config の Host エイリアス
 ```
 
-優先順位は **CLI > ssh_config > 組込デフォルト**。明示的な `user@` や `-p` は常に config より優先される。
-`known_hosts` は解決後の `HostName` でキーイングする（OpenSSH の既定挙動）。
+`-i` は**配置する公開鍵**で、ログインに使う鍵ではない。ログインに使う鍵は `~/.ssh/config` か `-o IdentityFile=<path>` で選ぶ。
 
-非対応: `ProxyJump` / `HostKeyAlias` / `Match` / `IdentityFile`。`-i` は**配置する公開鍵**であり
-`IdentityFile` とは無関係（ssh-pushkey はパスワード認証）。config が無い・壊れている場合は無視して続行する。
+設定にあるポート転送と `RemoteCommand` は、配置の間だけ無効にする。
+
+`ssh` の版によっては、コマンドラインの Windows ドメインアカウント（`DOMAIN\user@host`）を受け付けない。その場合は、`Host` エイリアスの下に `User DOMAIN\user` と書く。
 
 ### デフォルト鍵の自動探索
 
@@ -67,15 +70,16 @@ ssh-pushkey myserver        # ~/.ssh/config から User/HostName/Port を解決
 | フラグ | デフォルト | 説明 |
 |--------|-----------|------|
 | `-i` | *（自動探索）* | 公開鍵ファイルのパス |
-| `-p` | `22` | SSH ポート番号（または `~/.ssh/config` の `Port`） |
+| `-p` | *（`ssh` が決める）* | SSH ポート番号 |
+| `-o` | - | `ssh` にそのまま渡すオプション。例: `-o IdentityFile=~/.ssh/old`。複数指定できる |
 | `-n`, `--dry-run` | `false` | 書き込まずに配置先だけをプレビュー |
 | `--insecure` | `false` | ホスト鍵検証をスキップ（非推奨） |
 | `--help` | - | ヘルプ表示 |
 | `--version` | - | バージョン表示 |
 
 `--dry-run` は「どのファイルに配置されるか」と「既に登録済みか」だけを報告し、書き込みも
-ACL 設定も行わない（`ssh-copy-id -n` 相当）。配置先はリモート側で判定するため、接続と
-パスワード入力は発生する。通常実行でも配置先パスを出力するので、どのファイルに書かれたかは
+ACL 設定も行わない（`ssh-copy-id -n` 相当）。配置先はリモート側で判定するため、
+ログインは必要。通常実行でも配置先パスを出力するので、どのファイルに書かれたかは
 事後にも確認できる。
 
 ### 例
@@ -89,13 +93,16 @@ ssh-pushkey -i ~/.ssh/id_rsa.pub -p 2222 user@server
 
 # ~/.ssh/config の Host エイリアスを使う
 ssh-pushkey myserver
+
+# 既存の鍵でログインして、新しい鍵を追加
+ssh-pushkey -i ~/.ssh/new.pub -o IdentityFile=~/.ssh/old -o IdentitiesOnly=yes user@server
 ```
 
 ## 何をしてくれるのか
 
-1. パスワード認証で SSH 接続
+1. 普段の `ssh` コマンドでログイン
 2. Administrators グループかどうかを判定
-3. `sshd_config` で `administrators_authorized_keys` が有効か確認
+3. この接続で sshd が `administrators_authorized_keys` を使うか確認
 4. 適切なファイルに公開鍵を BOM なし UTF-8 で書き込み
 5. `.ssh` ディレクトリと鍵ファイルの両方に `icacls` で Well-known SID ベースの ACL を設定（`SYSTEM`、`Administrators`、現在のユーザー）
 
@@ -114,11 +121,9 @@ go build -ldflags "-X main.version=$(git describe --tags --abbrev=0)" -o ssh-pus
 
 ### ホスト鍵検証
 
-デフォルトで `~/.ssh/known_hosts` を使ってリモートホストの鍵を検証する（OpenSSH と同じ挙動）。初回接続時はフィンガープリントを表示して確認を求め（Trust on First Use）、承認すると `known_hosts` に自動追記する。
+ホスト鍵は `ssh` が `known_hosts` と照合する。未知のホストでは、フィンガープリントの確認を求められる。
 
-ホスト鍵が前回と異なる場合はプロンプトで更新を確認する。正当な鍵ローテーションに対応しつつ、MITM 攻撃の可能性も警告する。
-
-ハッシュ化 known_hosts エントリ（`HashKnownHosts yes`）にも完全対応 — マッチングも書き込みもハッシュ形式を維持する。
+ホスト鍵が前回と違う場合、`ssh` は接続を拒否する。正当な変更だと分かっているときは、`ssh-keygen -R <host>` で古い鍵を消してから、もう一度実行する。
 
 `--insecure` でホスト鍵検証をスキップできるが、パスワードが中間者攻撃で漏洩するリスクがあるため **非推奨**。
 
