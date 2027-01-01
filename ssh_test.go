@@ -30,6 +30,7 @@ type fakeSSH struct {
 	Output  string // 標準出力に返す内容
 	Exit    int
 	Hang    bool     // 出力の後、終わらずに待ち続ける
+	Release string   // このファイルができたら、Hang をやめて終わる
 	Record  string   // 受け取った引数と標準入力を書くファイル
 	Unknown []string // 知らない設定の名前。渡されたら、古い ssh と同じく 255 で終わる
 }
@@ -68,7 +69,11 @@ func runFakeSSH(spec string) {
 	}
 	io.WriteString(os.Stdout, f.Output)
 	if f.Hang {
-		time.Sleep(time.Minute)
+		for end := time.Now().Add(time.Minute); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
+			if _, err := os.Stat(f.Release); err == nil {
+				break
+			}
+		}
 	}
 	os.Exit(f.Exit)
 }
@@ -227,7 +232,8 @@ func TestRunPowerShell_TimeoutStartsAfterLogin(t *testing.T) {
 		}
 	})
 	t.Run("before login", func(t *testing.T) {
-		conn, _ := fakeConn(t, fakeSSH{Hang: true})
+		release := filepath.Join(t.TempDir(), "release")
+		conn, _ := fakeConn(t, fakeSSH{Hang: true, Release: release})
 		done := make(chan struct{})
 		go func() { conn.runPowerShell("x"); close(done) }()
 		select {
@@ -238,6 +244,15 @@ func TestRunPowerShell_TimeoutStartsAfterLogin(t *testing.T) {
 		// 待っている ssh を、Ctrl+C と同じ経路で終わらせる。
 		self, _ := os.FindProcess(os.Getpid())
 		if err := self.Signal(os.Interrupt); err != nil {
+			// Windows では送れない。偽の ssh を残すと、go test が実行ファイルを消せずに失敗する。
+			if err := os.WriteFile(release, nil, 0600); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case <-done:
+			case <-time.After(10 * time.Second):
+				t.Fatal("the fake ssh did not exit after it was released")
+			}
 			t.Skipf("cannot send an interrupt on this OS: %v", err)
 		}
 		select {
