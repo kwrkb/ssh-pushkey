@@ -80,7 +80,11 @@ GitHub Actions の CI が PR / master push で `make check` 相当を実行す�
       入力でき、Ctrl+C でプロセスが残らないこと（2027-01-02 に試作で確認。記録は `docs/auth-design-review.md` の付録）
 - [x] `VISION.md` の改訂（2027-01-02）
 - [ ] v2.0.0-rc で、両アカウントの統合テストが `ssh` 経由で通ること
-- [ ] v2.0.0 リリース
+- [ ] v2.0.0 リリース（README / README_ja の rc の注記を外し、`CHANGELOG.md` の rc の内容を 2.0.0 にまとめる）
+
+v1 系の修正版は、必要になったときに `v1.9.5` のタグからブランチを切って出す（`master` は v2）。
+v2.0.0 より後に出す場合は、そのブランチの `.goreleaser.yaml` を `make_latest: false` と `skip_upload: true` にする。
+既定のままだと、GitHub の Latest と Scoop が v1 に戻る。
 
 コマンドラインの `DOMAIN\user@host` は、そのまま渡し、拒否されたときだけ ssh_config での書き方を案内する（2027-01-02 決定。
 Windows の `ssh.exe` 9.5 と 10.4 は受け付け、Git 付属版と Linux の新しい版は拒否する）。

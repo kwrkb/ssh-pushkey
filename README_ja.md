@@ -12,6 +12,8 @@ Windows OpenSSH サーバー向けの `ssh-copy-id` 代替ツール。
 
 ## インストール
 
+> **v2 はリリース候補（rc）で、このページは v2 の説明。** Scoop で入るのは、まだ v1.9.5（SSH 接続を内蔵し、パスワード認証だけに対応。[v1.9.5 の README](https://github.com/kwrkb/ssh-pushkey/blob/v1.9.5/README_ja.md)）。v2 を試すには、[v2.0.0-rc.1](https://github.com/kwrkb/ssh-pushkey/releases/tag/v2.0.0-rc.1) をダウンロードするか、ソースから入れる。
+
 Windows の場合は [Scoop](https://scoop.sh/) を使う:
 
 ```powershell
