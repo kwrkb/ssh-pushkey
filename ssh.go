@@ -576,8 +576,9 @@ func runRemotePowerShell(client *ssh.Client, script string) (string, error) {
 }
 
 // remoteCommandTimeout は、リモートのスクリプト 1 本を待つ上限。実測では通常 3〜5 秒、負荷を
-// かけても 13 秒ほどで終わる。テストで短くするため変数にしている。
-var remoteCommandTimeout = 60 * time.Second
+// かけても 13 秒ほどで終わる。無限に待つのを防ぐためのものなので、遅いホストを打ち切らないよう
+// 長めに取る。テストで短くするため変数にしている。
+var remoteCommandTimeout = 180 * time.Second
 
 // errRemoteTimeout は、リモートの処理が remoteCommandTimeout 以内に終わらなかったことを示す。
 // 処理がどこまで進んだかは分からないので、呼び出し側は別の手段で続けずに中断すること。
