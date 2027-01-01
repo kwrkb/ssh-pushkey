@@ -43,6 +43,13 @@ make itest-all     # admin → user の順で両方
   - **GitHub**: `.github/workflows/release.yml` が `v*` タグで test → `govulncheck` → GoReleaser（`.goreleaser.yaml`）を実行 → バイナリ付きリリース + Scoop manifest を別リポジトリ `kwrkb/scoop-bucket` へ push（PAT は 1Password から取得）。本文は公開後に CHANGELOG.md 抽出で `gh release edit` する
 - リリース手順: `CHANGELOG.md` 更新 → タグ作成 → 両リモートに push → 両 CI が自動でリリース作成
 - リリース後は `gh api repos/kwrkb/ssh-pushkey/releases/tags/<tag> --jq '(.body|length)'` で本文が入ったか確認する（アセットの有無だけで判断しない）
+- v1 系の修正版（v2.0.0 の公開後に出す場合。`master` は v2）:
+  - 対象は、セキュリティの問題と、鍵を配置できない・サーバーの設定を壊すような重大な不具合だけ。機能追加はしない
+  - 最新の v1 タグから `release/v1` を切り、PR/MR もそこへ向ける。`master` へはマージしない
+  - v2 とはコードが大きく違うので、同じ問題が v2 にもあるかを確かめ、あれば別々に直す
+  - タグを打つ前に、そのブランチの `.goreleaser.yaml` を `make_latest: false` と `skip_upload: true` にする。既定のままだと、GitHub の Latest と Scoop が v1 に戻る
+  - `CHANGELOG.md` の項目は `master` にも載せる
+  - 需要が無さそうなら v1 の修正はやめる。やめるときはユーザーが決め、README の v1.9.5 の案内に「修正は終了」と書き、この項目を消す
 - `.goreleaser.yaml` を変えたらマージ前に `goreleaser check` → `goreleaser release --snapshot --clean` でローカル検証する（CI と同じ v2 系を使う）
 - CI: `.github/workflows/ci.yml` が PR / master push で build + vet + test + integration テストのコンパイル検査を実行（Go は `go.mod` 準拠）。`make check` とほぼ同内容なのでローカルで通れば CI も通る
 

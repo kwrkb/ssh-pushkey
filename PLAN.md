@@ -25,7 +25,7 @@ ssh-pushkey/
 **v1.9.5 リリース済み（2027-01-02）。RSA 3072 以上の鍵の配置失敗と、鍵のコメントからのコマンド実行（セキュリティ）の修正を含む。
 v2（接続と認証を `ssh` に任せる）は実装して master にマージ済み（2027-01-02、PR #44 / MR !40）。
 v2.0.0-rc.1 を Pre-release として公開済み（2027-01-02）。次は rc を使って確かめ、v2.0.0 をリリースする。
-v1 系は不具合の修正だけにする。**
+v1 系は重大な不具合とセキュリティの修正だけにし、需要が無さそうならそのうちやめる。**
 
 Step 1〜12（初期実装 / ACL 準拠 / ホスト鍵検証 / 全体レビュー対応 / 信頼性向上）および
 Issue #4・#16・#17 は完了。`CHANGELOG.md` に各リリースの内容、`LESSONS.md` に判断の記録がある。
@@ -84,9 +84,7 @@ GitHub Actions の CI が PR / master push で `make check` 相当を実行す�
       （2027-01-02、rc.1 のコードで検証用仮想マシンに対して 11 件ずつ全件 PASS）
 - [ ] v2.0.0 リリース（README / README_ja の rc の注記を外し、`CHANGELOG.md` の rc の内容を 2.0.0 にまとめる）
 
-v1 系の修正版は、必要になったときに `v1.9.5` のタグからブランチを切って出す（`master` は v2）。
-v2.0.0 より後に出す場合は、そのブランチの `.goreleaser.yaml` を `make_latest: false` と `skip_upload: true` にする。
-既定のままだと、GitHub の Latest と Scoop が v1 に戻る。
+v1 系の修正版の出し方は `.claude/CLAUDE.md` の Git Workflow にある。
 
 コマンドラインの `DOMAIN\user@host` は、そのまま渡し、拒否されたときだけ ssh_config での書き方を案内する（2027-01-02 決定。
 Windows の `ssh.exe` 9.5 と 10.4 は受け付け、Git 付属版と Linux の新しい版は拒否する）。
