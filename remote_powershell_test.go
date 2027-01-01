@@ -2,10 +2,12 @@ package main
 
 import (
 	"encoding/base64"
+	"errors"
 	"io"
 	"net"
 	"strings"
 	"testing"
+	"time"
 
 	"golang.org/x/crypto/ssh"
 )
@@ -19,9 +21,15 @@ type execRequest struct {
 	stdin   string
 }
 
-// startExecSSHServer は exec を 1 回だけ受け、受け取ったコマンドと標準入力を記録して
-// reply と exitStatus を返す SSH サーバーを立て、接続済みのクライアントを返す。
-func startExecSSHServer(t *testing.T, reply string, exitStatus uint32) (*ssh.Client, <-chan execRequest) {
+type execReply struct {
+	output string
+	status uint32
+}
+
+// startExecSSHServer は、n 回目の exec に replies[n] を返す SSH サーバーを立て、接続済みの
+// クライアントを返す。受け取ったコマンドと標準入力は記録する。replies を使い切った後の exec には
+// 何も返さず、応答しないサーバーを模す。
+func startExecSSHServer(t *testing.T, replies ...execReply) (*ssh.Client, <-chan execRequest) {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -31,7 +39,7 @@ func startExecSSHServer(t *testing.T, reply string, exitStatus uint32) (*ssh.Cli
 
 	config := &ssh.ServerConfig{NoClientAuth: true}
 	config.AddHostKey(generateHostKey(t))
-	got := make(chan execRequest, 1)
+	got := make(chan execRequest, len(replies)+1)
 
 	go func() {
 		conn, err := ln.Accept()
@@ -61,8 +69,13 @@ func startExecSSHServer(t *testing.T, reply string, exitStatus uint32) (*ssh.Cli
 				req.Reply(true, nil)
 				stdin, _ := io.ReadAll(ch)
 				got <- execRequest{payload.Command, string(stdin)}
-				io.WriteString(ch, reply)
-				ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{exitStatus}))
+				if len(replies) == 0 {
+					continue
+				}
+				reply := replies[0]
+				replies = replies[1:]
+				io.WriteString(ch, reply.output)
+				ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{reply.status}))
 				ch.Close()
 			}
 		}
@@ -94,7 +107,7 @@ func TestRunRemotePowerShell_SendsScriptOverStdin(t *testing.T) {
 	commands := map[string]bool{}
 	for name, script := range scripts {
 		t.Run(name, func(t *testing.T) {
-			client, got := startExecSSHServer(t, "KEY_DEPLOYED:x\r\n", 0)
+			client, got := startExecSSHServer(t, execReply{"KEY_DEPLOYED:x\r\n", 0})
 			out, err := runRemotePowerShell(client, script)
 			if err != nil {
 				t.Fatalf("runRemotePowerShell: %v", err)
@@ -129,13 +142,45 @@ func TestRunRemotePowerShell_SendsScriptOverStdin(t *testing.T) {
 }
 
 func TestRunRemotePowerShell_ReportsFailureWithOutput(t *testing.T) {
-	client, _ := startExecSSHServer(t, "ACL_SET_FAILED_DIR|denied\r\n", 1)
+	client, _ := startExecSSHServer(t, execReply{"ACL_SET_FAILED_DIR|denied\r\n", 1})
 	out, err := runRemotePowerShell(client, "exit 1")
 	if err == nil {
 		t.Fatal("expected an error for a non-zero exit status")
 	}
 	if !hasMarkerLine(out, "ACL_SET_FAILED_DIR") {
 		t.Errorf("output must be returned together with the error, got %q", out)
+	}
+}
+
+// 応答しないホストで待ち続けず、DeployKey がエラーで終わること。配置先の確認の途中で応答が
+// 無くなったときも、ユーザー側への配置などの代わりの手段に進まず、そこで止まること。
+func TestDeployKey_StopsWhenRemoteDoesNotRespond(t *testing.T) {
+	prev := remoteCommandTimeout
+	remoteCommandTimeout = 300 * time.Millisecond
+	t.Cleanup(func() { remoteCommandTimeout = prev })
+
+	replies := []execReply{
+		{"True\r\n", 0},
+		{"192.0.2.10 50000 192.0.2.20 22\r\n", 0},
+		{"SSHD_T_FAILED\r\n", 0},
+		{"ADMIN_KEYS_ENABLED\r\n", 0},
+	}
+	stages := []string{"admin check", "SSH_CONNECTION", "sshd -T", "sshd_config", "deploy"}
+	for n, stage := range stages {
+		t.Run(stage, func(t *testing.T) {
+			client, got := startExecSSHServer(t, replies[:n]...)
+			start := time.Now()
+			err := DeployKey(client, newTestPubKeyBlob(t)+" x@y", false)
+			if !errors.Is(err, errRemoteTimeout) {
+				t.Fatalf("err = %v, want errRemoteTimeout", err)
+			}
+			if d := time.Since(start); d > 5*time.Second {
+				t.Errorf("took %v", d)
+			}
+			if len(got) != n+1 {
+				t.Errorf("server received %d commands, want %d (nothing after the timeout)", len(got), n+1)
+			}
+		})
 	}
 }
 

@@ -573,7 +573,39 @@ func runRemotePowerShell(client *ssh.Client, script string) (string, error) {
 	return runRemoteCommand(client, powerShellCommandPrefix+encodePowerShellCommand(powerShellBootstrap), powerShellStdin(script))
 }
 
+// remoteCommandTimeout は、リモートのスクリプト 1 本を待つ上限。実測では通常 3〜5 秒、負荷を
+// かけても 13 秒ほどで終わる。テストで短くするため変数にしている。
+var remoteCommandTimeout = 60 * time.Second
+
+// errRemoteTimeout は、リモートの処理が remoteCommandTimeout 以内に終わらなかったことを示す。
+// 処理がどこまで進んだかは分からないので、呼び出し側は別の手段で続けずに中断すること。
+var errRemoteTimeout = errors.New("no response from the remote host; its state is unknown, so run ssh-pushkey again to finish (a key that is already there is not added twice)")
+
+// runRemoteCommand はコマンドを実行して出力を返す。remoteCommandTimeout を超えたら接続ごと閉じて
+// errRemoteTimeout を返す（以後、この client は使えない）。
 func runRemoteCommand(client *ssh.Client, command, stdin string) (string, error) {
+	type result struct {
+		output string
+		err    error
+	}
+	done := make(chan result, 1)
+	go func() {
+		output, err := runSession(client, command, stdin)
+		done <- result{output, err}
+	}()
+
+	timer := time.NewTimer(remoteCommandTimeout)
+	defer timer.Stop()
+	select {
+	case r := <-done:
+		return r.output, r.err
+	case <-timer.C:
+		client.Close()
+		return "", fmt.Errorf("timed out after %s: %w", remoteCommandTimeout, errRemoteTimeout)
+	}
+}
+
+func runSession(client *ssh.Client, command, stdin string) (string, error) {
 	session, err := client.NewSession()
 	if err != nil {
 		return "", fmt.Errorf("failed to create session: %w", err)
