@@ -5,7 +5,9 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [2.0.0-rc.1] - 2027-01-02
+
+This is a release candidate. Scoop and `go install github.com/kwrkb/ssh-pushkey@latest` stay on v1.9.5. To try it, download an archive from this release, or run `go install github.com/kwrkb/ssh-pushkey/v2@v2.0.0-rc.1`.
 
 ### Changed
 
@@ -295,7 +297,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Duplicate key detection
 - PowerShell remote execution via `-EncodedCommand` (UTF-16LE Base64)
 
-[Unreleased]: https://gitlab.com/kwrkb/ssh-pushkey/-/compare/v1.9.5...HEAD
+[Unreleased]: https://gitlab.com/kwrkb/ssh-pushkey/-/compare/v2.0.0-rc.1...HEAD
+[2.0.0-rc.1]: https://gitlab.com/kwrkb/ssh-pushkey/-/compare/v1.9.5...v2.0.0-rc.1
 [1.9.5]: https://gitlab.com/kwrkb/ssh-pushkey/-/compare/v1.9.4...v1.9.5
 [1.9.4]: https://gitlab.com/kwrkb/ssh-pushkey/-/compare/v1.9.3...v1.9.4
 [1.9.3]: https://gitlab.com/kwrkb/ssh-pushkey/-/compare/v1.9.2...v1.9.3

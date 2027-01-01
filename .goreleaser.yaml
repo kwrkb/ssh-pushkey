@@ -51,6 +51,8 @@ release:
   github:
     owner: kwrkb
     name: ssh-pushkey
+  # v2.0.0-rc.1 のようなタグは Pre-release として公開し、Latest は正式版のままにする
+  prerelease: auto
 
 # Scoop — Windows クライアント向けの配布チャネル。
 # Windows OpenSSH には ssh-copy-id が存在しないため、代替が無いのはこの層だけ。
