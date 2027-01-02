@@ -12,6 +12,7 @@ Windows OpenSSH サーバーへ SSH 公開鍵を配置する CLI ツール（`ss
 - `*_test.go` — ユニットテスト（`main_test.go` / `ssh_test.go` / `deploy_test.go`）。`ssh` の代わりはテストの実行ファイル自身が務める（`fakeConn`）
 - `integration_test.go` — 統合テスト（`//go:build integration`、実機 Windows SSH 必要）
 - `integration_fixture_test.go` — 統合テストが鍵ファイルを退避・復元するスクリプトの生成（ロック・実行ごとの退避名）と、そのユニットテスト（build tag なし）
+- `scripts/leftover-admin-access.ps1` — 以前の版が残した管理者個人の権限を調べて消す、サーバー上で使うスクリプト。Windows PowerShell 5.1 が BOM なしで読めるよう ASCII だけで書く
 - `docs/` — 検証記録（`match-address-verification.md`）と、管理者用の配置先を通す Windows 11 仮想マシンの構築手順（`windows11-vm-test-env.md`）
 
 ## 開発コマンド

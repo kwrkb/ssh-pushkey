@@ -7,6 +7,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/rsa"
+	"encoding/base64"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -901,6 +902,51 @@ func TestIntegration_ReapplyACLOnExistingKey(t *testing.T) {
 	for _, want := range wants {
 		if !hasMarkerLine(out, want) {
 			t.Errorf("ACL should be repaired on redeploy of an existing key (missing %q)\noutput:\n%s", want, out)
+		}
+	}
+}
+
+// TestIntegration_LeftoverAccessScript は、以前の版が残した個人の権限を調べるスクリプトが、それだけを
+// 見つけて取り除くことを、一時フォルダーで確かめる。実際の C:\ProgramData\ssh には触らない。
+func TestIntegration_LeftoverAccessScript(t *testing.T) {
+	env := loadTestEnv(t)
+	if !expectAdminKeyFile(t) {
+		t.Skip("needs an administrator account")
+	}
+	conn := testConn(t, env)
+	script, err := os.ReadFile("scripts/leftover-admin-access.ps1")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 以前の版が付けた「継承なしのフルコントロール」を、本人と削除されたアカウントに付ける。
+	// Guests への読み取りなど、ほかの権限は残ること。
+	out, err := conn.runPowerShell("$d = Join-Path $env:TEMP 'pushkey-test-leftover-" + newFixtureID(t) + "'\n" +
+		"$s = \"$d.ps1\"; $k = Join-Path $d 'administrators_authorized_keys'\n" +
+		"$sid = ([System.Security.Principal.WindowsIdentity]::GetCurrent()).User.Value\n" +
+		"function Get-State { (Get-Acl $d).Sddl + ' ' + (Get-Acl $k).Sddl }\n" +
+		"function Invoke-Script { & powershell -NoProfile -ExecutionPolicy Bypass -Command \"& '$s' -SshDir '$d' $args; exit `$LASTEXITCODE\" | Out-Null; $LASTEXITCODE }\n" +
+		"try {\n" +
+		"  New-Item -ItemType Directory $d | Out-Null; Set-Content $k 'x'\n" +
+		"  [IO.File]::WriteAllBytes($s, [Convert]::FromBase64String('" + base64.StdEncoding.EncodeToString(script) + "'))\n" +
+		"  icacls $d /inheritance:r /grant '*S-1-5-18:(OI)(CI)(F)' /grant '*S-1-5-32-544:(OI)(CI)(F)' /grant '*S-1-5-32-546:(OI)(CI)(RX)' | Out-Null\n" +
+		"  icacls $k /inheritance:r /grant '*S-1-5-18:(F)' /grant '*S-1-5-32-544:(F)' | Out-Null\n" +
+		"  $clean = Get-State; Write-Output \"CLEAN_EXIT:$(Invoke-Script)\"\n" +
+		"  foreach ($p in @($d, $k)) {\n" +
+		"    $a = Get-Acl $p\n" +
+		"    foreach ($who in @($sid, 'S-1-5-21-1-2-3-4999')) { $a.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule([Security.Principal.SecurityIdentifier]$who, 'FullControl', 'Allow'))) }\n" +
+		"    Set-Acl $p $a\n" +
+		"  }\n" +
+		"  $left = Get-State; Write-Output \"SEEDED:$($left -ne $clean)\"\n" +
+		"  Write-Output \"REPORT_EXIT:$(Invoke-Script)\"; Write-Output \"REPORT_UNCHANGED:$((Get-State) -eq $left)\"\n" +
+		"  Write-Output \"REMOVE_EXIT:$(Invoke-Script '-Remove' '-Confirm:0')\"; Write-Output \"REMOVED:$((Get-State) -eq $clean)\"\n" +
+		"} finally { Remove-Item -Recurse -Force $d, $s -ErrorAction SilentlyContinue }\n")
+	if err != nil {
+		t.Fatalf("failed to run the script: %v\noutput:\n%s", err, out)
+	}
+	for _, want := range []string{"CLEAN_EXIT:0", "SEEDED:True", "REPORT_EXIT:1", "REPORT_UNCHANGED:True", "REMOVE_EXIT:0", "REMOVED:True"} {
+		if !hasMarkerLine(out, want) {
+			t.Errorf("missing %q\noutput:\n%s", want, out)
 		}
 	}
 }

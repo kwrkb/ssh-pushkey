@@ -4,6 +4,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"fmt"
+	"os"
 	"regexp"
 	"strings"
 	"testing"
@@ -820,4 +821,24 @@ func newTestPubKeyBlob(t *testing.T) string {
 		t.Fatalf("new public key: %v", err)
 	}
 	return strings.TrimSpace(string(ssh.MarshalAuthorizedKey(pk)))
+}
+
+// TestLeftoverAccessScript は、配布するスクリプトが Windows PowerShell 5.1 でも読めることを確かめる。
+// 5.1 は BOM の無いファイルを ANSI として読むので、ASCII だけで書く。動作は統合テストで確かめる。
+func TestLeftoverAccessScript(t *testing.T) {
+	script, err := os.ReadFile("scripts/leftover-admin-access.ps1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, b := range script {
+		if b > 0x7e {
+			t.Fatalf("the script must be ASCII only, found byte %#x at offset %d", b, i)
+		}
+	}
+	out, err := runLocalPowerShell(t, "$errors = $null\n"+
+		"$null = [System.Management.Automation.Language.Parser]::ParseInput('"+escapePowerShellSingleQuoted(string(script))+"', [ref]$null, [ref]$errors)\n"+
+		"Write-Output \"ERRORS:$($errors.Count) $errors\"\n")
+	if err != nil || markerValue(out, "ERRORS:") != "0" {
+		t.Errorf("the script has syntax errors: %v\noutput:\n%s", err, out)
+	}
 }
