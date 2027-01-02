@@ -3,6 +3,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -301,5 +302,60 @@ func TestLoginHint(t *testing.T) {
 	}
 	if got := loginHint(errSSHFailed, &sshConn{dest: "admin@host", batch: true}); !strings.Contains(got, "not a terminal") {
 		t.Errorf("no hint for a run without a terminal: %q", got)
+	}
+}
+
+func TestExpandHome(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+
+	want := filepath.Join(home, ".ssh", "id_rsa.pub")
+	tests := map[string]string{
+		"~/.ssh/id_rsa.pub": want,
+		".ssh/id_rsa.pub":   ".ssh/id_rsa.pub",
+		"./~/key.pub":       "./~/key.pub",
+		"~other/key.pub":    "~other/key.pub",
+		"~":                 "~",
+	}
+	// Windows 以外では、~\ で始まるのはただのファイル名。
+	tests[`~\.ssh\id_rsa.pub`] = `~\.ssh\id_rsa.pub`
+	if runtime.GOOS == "windows" {
+		tests[`~\.ssh\id_rsa.pub`] = want
+	}
+	for in, want := range tests {
+		got, err := expandHome(in)
+		if err != nil || got != want {
+			t.Errorf("expandHome(%q) = %q, %v, want %q", in, got, err, want)
+		}
+	}
+}
+
+func TestResolveKey_ExpandsHome(t *testing.T) {
+	path := writeTempPubKey(t, validEd25519PubKey+"\n")
+	t.Setenv("HOME", filepath.Dir(path))
+	t.Setenv("USERPROFILE", filepath.Dir(path))
+
+	_, source, err := resolveKey("~/" + filepath.Base(path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if source != path {
+		t.Errorf("source = %q, want %q", source, path)
+	}
+}
+
+func TestExtraArgsError(t *testing.T) {
+	tests := []struct {
+		args []string
+		want string
+	}{
+		{[]string{"u@h", "-p", "2222"}, "options must come before the host: put -p before u@h"},
+		{[]string{"u@h", "u@h2"}, "unexpected argument after the host"},
+	}
+	for _, tt := range tests {
+		if err := extraArgsError(tt.args); !strings.Contains(err.Error(), tt.want) {
+			t.Errorf("extraArgsError(%q) = %v, want it to contain %q", tt.args, err, tt.want)
+		}
 	}
 }

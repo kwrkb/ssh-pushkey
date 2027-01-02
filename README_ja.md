@@ -74,7 +74,7 @@ ssh-pushkey myserver        # ~/.ssh/config の Host エイリアス
 | `-o` | - | `ssh` にそのまま渡すオプション。例: `-o IdentityFile=~/.ssh/old`。複数指定できる |
 | `-n`, `--dry-run` | `false` | 書き込まずに配置先だけをプレビュー |
 | `--insecure` | `false` | ホスト鍵検証をスキップ（非推奨） |
-| `--help` | - | ヘルプ表示 |
+| `-h`, `--help` | - | ヘルプ表示 |
 | `--version` | - | バージョン表示 |
 
 `--dry-run` は「どのファイルに配置されるか」と「既に登録済みか」だけを報告し、書き込みも

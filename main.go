@@ -41,7 +41,7 @@ Options:
   -n, --dry-run          preview the deployment target without writing the key
                          (still logs in)
   --insecure             skip host key verification (vulnerable to MITM)
-  --help                 print this help
+  -h, --help             print this help
   --version              print version
 
 Examples:
@@ -87,8 +87,12 @@ func main() {
 		os.Exit(0)
 	}
 
-	if flag.NArg() != 1 {
+	if flag.NArg() == 0 {
 		flag.Usage()
+		os.Exit(1)
+	}
+	if flag.NArg() > 1 {
+		fmt.Fprintf(os.Stderr, "Error: %v\n", extraArgsError(flag.Args()))
 		os.Exit(1)
 	}
 
@@ -159,6 +163,15 @@ func main() {
 	}
 }
 
+// extraArgsError は、接続先の後ろに引数が続いたときのエラーを返す。flag は接続先で解析をやめるので、
+// 後ろに書いたオプションもここに来る。
+func extraArgsError(args []string) error {
+	if strings.HasPrefix(args[1], "-") {
+		return fmt.Errorf("options must come before the host: put %s before %s", args[1], args[0])
+	}
+	return fmt.Errorf("unexpected argument after the host: %q (only one host can be given)", args[1])
+}
+
 // optionList は繰り返し指定できる -o の値を、順番どおりにためる。
 type optionList []string
 
@@ -192,6 +205,10 @@ func loginHint(err error, conn *sshConn) string {
 // ~/.ssh/id_*.pub file.
 func resolveKey(explicitPath string) (key, source string, err error) {
 	if explicitPath != "" {
+		explicitPath, err = expandHome(explicitPath)
+		if err != nil {
+			return "", "", err
+		}
 		k, err := readPubKey(explicitPath)
 		return k, explicitPath, err
 	}
@@ -209,6 +226,19 @@ func resolveKey(explicitPath string) (key, source string, err error) {
 		return "", "", err
 	}
 	return k, path, nil
+}
+
+// expandHome は先頭の ~/ をホームディレクトリに置き換える。cmd.exe と Windows PowerShell 5.1 は
+// ~ を展開せずに渡してくる。~\ を区切りとみなすのは Windows だけ。
+func expandHome(path string) (string, error) {
+	if len(path) < 2 || path[0] != '~' || !os.IsPathSeparator(path[1]) {
+		return path, nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", fmt.Errorf("cannot determine home directory: %w", err)
+	}
+	return filepath.Join(home, path[2:]), nil
 }
 
 // parseSshAddOutput extracts the first key line from ssh-add -L output.

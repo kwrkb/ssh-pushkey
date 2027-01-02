@@ -74,7 +74,7 @@ Supported key types include `ed25519`, `rsa`, `ecdsa`, and FIDO/U2F (`sk-ssh-ed2
 | `-o` | - | Option passed to `ssh` as is, for example `-o IdentityFile=~/.ssh/old`. Repeatable |
 | `-n`, `--dry-run` | `false` | Preview the deployment target without writing the key |
 | `--insecure` | `false` | Skip host key verification (not recommended) |
-| `--help` | - | Show help |
+| `-h`, `--help` | - | Show help |
 | `--version` | - | Show version |
 
 `--dry-run` reports which file the key *would* go to and whether it is already

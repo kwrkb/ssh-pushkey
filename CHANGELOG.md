@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- `-i ~/.ssh/id_rsa.pub`, as shown in `--help`, now works in `cmd.exe` and Windows PowerShell 5.1. These shells pass `~` as is, and the tool failed with `cannot read public key file`. A leading `~/` (and `~\` on Windows) is now replaced with your home directory.
+- Options after the host, such as `ssh-pushkey user@host -p 2222`, now give a one-line error that says to put them before the host, instead of the whole help text.
+- `--help` now lists `-h`.
+
 ## [2.0.0] - 2027-01-02
 
 ssh-pushkey now logs in with your own `ssh` command. Scoop moves to v2 on the next `scoop update ssh-pushkey`, so make sure that `ssh` is on your `PATH`. v1 gets fixes for security and serious bugs only, until January 2028 at the latest. The product code is the same as in v2.0.0-rc.1.
