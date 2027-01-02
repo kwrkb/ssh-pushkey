@@ -105,17 +105,30 @@ $isAdmin = @('sshd-t-admin', 'config-admin') -contains $reason
 Write-Output "TARGET_REASON:$reason"
 `
 
+// writeMarkerFunction は、パスやアカウント名を含む行を UTF-8 で出す PowerShell 関数。Write-Output は
+// サーバーのコードページで出力するので、日本語のユーザー名などが化け、表示した直し方のコマンドも
+// 動かなくなる。[Console]::OutputEncoding を途中で変えても、すでに出力を始めていると効かない。
+const writeMarkerFunction = `function Write-Marker([string]$s) {
+  $b = [System.Text.Encoding]::UTF8.GetBytes($s + "` + "`n" + `")
+  $o = [System.Console]::OpenStandardOutput()
+  $o.Write($b, 0, $b.Length)
+  $o.Flush()
+}
+`
+
 // keyFileCheckFunction は、sshd が鍵ファイルごと無視する原因になる所有者と ACE を返す PowerShell 関数。
 // sshd（Win32-OpenSSH の check_secure_file_permission）と同じく、信頼する主体以外が所有しているか、
-// 書き込みを許可されていれば拒否の対象とする。0x116 は sshd が見る権限（FILE_WRITE_DATA,
-// FILE_APPEND_DATA, FILE_WRITE_EA, FILE_WRITE_ATTRIBUTES）。ホストの状態に触らないので、手元の
+// 変更を許可されていれば拒否の対象とする。0xD0116 は sshd が見る権限（FILE_WRITE_DATA,
+// FILE_APPEND_DATA, FILE_WRITE_EA, FILE_WRITE_ATTRIBUTES, DELETE, WRITE_DAC, WRITE_OWNER）。
+// 後の 3 つを見るのは OpenSSH 10.4 からだが、版に関わらず対象にする。サーバーの更新でログインできなく
+// なるうえ、その権限があれば結局ファイルを変えられる。ホストの状態に触らないので、手元の
 // PowerShell で動かしてテストできる。$aces は許可 ACE を "<SID>|<アクセスマスク>" で並べたもの。
 const keyFileCheckFunction = `function Get-KeyFileProblems([string]$owner, [string[]]$aces, [string[]]$trusted) {
   if ($trusted -notcontains $owner) { Write-Output "KEYFILE_OWNER:$owner" }
   $seen = @()
   foreach ($ace in $aces) {
     $sid, $mask = $ace -split '\|'
-    if (([int]$mask -band 0x116) -eq 0 -or $trusted -contains $sid -or $seen -contains $sid) { continue }
+    if (([int]$mask -band 0xD0116) -eq 0 -or $trusted -contains $sid -or $seen -contains $sid) { continue }
     $seen += $sid
     Write-Output "KEYFILE_WRITER:$sid"
   }
@@ -140,9 +153,9 @@ if (Test-Path $keyFile) {
     foreach ($p in $problems) {
       $name = ''
       try { $name = $sidType::new(($p -split ':', 2)[1]).Translate([System.Security.Principal.NTAccount]).Value } catch { }
-      Write-Output "$p|$name"
+      Write-Marker "$p|$name"
     }
-    Write-Output "KEYFILE_REJECTED:$keyFile"
+    Write-Marker "KEYFILE_REJECTED:$keyFile"
     exit 1
   }
 }
@@ -166,6 +179,7 @@ func buildDeployScript(pubKey, keyBlob string, dryRun bool) string {
 	// 他の OS の PowerShell に "powershell" の名前でつながった場合に、何も変えずに止まる。
 	sb.WriteString("if ($env:OS -ne 'Windows_NT') { Write-Output 'NOT_WINDOWS'; exit 1 }\n")
 
+	sb.WriteString(writeMarkerFunction)
 	sb.WriteString(targetFunctions)
 	sb.WriteString(targetDecision)
 	sb.WriteString(keyFileCheckFunction)
@@ -217,7 +231,7 @@ if (Test-Path $keyFile) {
 
 	// dry-run: 配置先と重複状態だけを報告して終了（書き込み・ディレクトリ作成なし）
 	sb.WriteString("if ($dryRun) {\n")
-	sb.WriteString("  Write-Output \"DRY_RUN_TARGET:$keyFile\"\n")
+	sb.WriteString("  Write-Marker \"DRY_RUN_TARGET:$keyFile\"\n")
 	sb.WriteString("  if ($exists) { Write-Output 'DRY_RUN_DUP:True' } else { Write-Output 'DRY_RUN_DUP:False' }\n")
 	sb.WriteString("  exit 0\n")
 	sb.WriteString("}\n")
@@ -284,7 +298,7 @@ if ($isAdmin) {
 
 	// dry-run と同様、実際の配置先パスをマーカーに付けて返す
 	// （非 Admin 時の $env:USERPROFILE 展開結果は Go 側では分からないため）。
-	sb.WriteString("if ($exists) { Write-Output \"KEY_ALREADY_EXISTS:$keyFile\" } else { Write-Output \"KEY_DEPLOYED:$keyFile\" }\n")
+	sb.WriteString("if ($exists) { Write-Marker \"KEY_ALREADY_EXISTS:$keyFile\" } else { Write-Marker \"KEY_DEPLOYED:$keyFile\" }\n")
 
 	return sb.String()
 }
@@ -344,18 +358,28 @@ func keyFileRejectedError(output string) error {
 	for _, line := range strings.Split(output, "\n") {
 		marker, value, _ := strings.Cut(strings.TrimSpace(line), ":")
 		sid, name, _ := strings.Cut(value, "|")
-		if name == "" {
+		unknown := name == ""
+		if unknown {
 			name = "unknown account"
 		}
 		switch marker {
 		case "KEYFILE_OWNER":
 			fmt.Fprintf(&sb, "\n  - %s (%s) owns the file:\n      icacls \"%s\" /setowner \"*S-1-5-32-544\"", name, sid, path)
 		case "KEYFILE_WRITER":
-			fmt.Fprintf(&sb, "\n  - %s (%s) can write to the file:\n      icacls \"%s\" /remove:g \"*%s\"", name, sid, path, sid)
+			fmt.Fprintf(&sb, "\n  - %s (%s) can change the file", name, sid)
+			if unknown {
+				// 削除されたアカウントなど、名前に解決できない SID の ACE を icacls は取り除けない（1332 で失敗する）。
+				fmt.Fprintf(&sb, " (in PowerShell):\n      $f = '%s'; $a = Get-Acl -LiteralPath $f; "+
+					"$a.PurgeAccessRules([Security.Principal.SecurityIdentifier]'%s'); Set-Acl -LiteralPath $f $a",
+					escapePowerShellSingleQuoted(path), sid)
+			} else {
+				fmt.Fprintf(&sb, ":\n      icacls \"%s\" /remove:g \"*%s\"", path, sid)
+			}
 		}
 	}
 	if strings.HasSuffix(path, `\administrators_authorized_keys`) {
-		sb.WriteString("\nssh-pushkey 2.0.1 and earlier gave write access to each administrator who deployed a key.")
+		sb.WriteString("\nssh-pushkey 2.0.1 and earlier gave write access to each administrator who deployed a key. " +
+			"If you did so too, run ssh-pushkey again after the fix: it removes your own entry, which locks out the others.")
 	}
 	return errors.New(sb.String())
 }

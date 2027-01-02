@@ -407,12 +407,19 @@ func TestIntegration_RejectedKeyFile(t *testing.T) {
 
 	// 余分な主体には、どの Windows にもある Guests グループを使う。
 	const other = "S-1-5-32-546"
+	// 削除されたアカウントの代わりに、どのアカウントにも割り当てられない SID を使う。
+	const deleted = "S-1-5-21-1-2-3-4999"
+	grantDeleted := "$a = Get-Acl $keyFile; $a.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule(" +
+		"[Security.Principal.SecurityIdentifier]'" + deleted + "', 'FullControl', 'Allow'))); Set-Acl $keyFile $a"
+	purgeDeleted := "$a.PurgeAccessRules([Security.Principal.SecurityIdentifier]'" + deleted + "'); Set-Acl -LiteralPath $f $a"
 	tests := []struct {
-		name, breakCmd, fixCmd string
-		adminOnly              bool // 所有者を他人に変えるには管理者権限が要る
+		name, breakCmd, inSDDL, fixCmd string
+		adminOnly                      bool // 所有者を他人に変えるには管理者権限が要る
 	}{
-		{"writer", "icacls $keyFile /grant '*" + other + ":(W)'", `/remove:g "*` + other + `"`, false},
-		{"owner", "icacls $keyFile /setowner '*" + other + "'", `/setowner "*S-1-5-32-544"`, true},
+		{"writer", "icacls $keyFile /grant '*" + other + ":(W)'", "BG", `/remove:g "*` + other + `"`, false},
+		{"delete only", "icacls $keyFile /grant '*" + other + ":(D)'", "BG", `/remove:g "*` + other + `"`, false},
+		{"deleted account", grantDeleted, deleted, purgeDeleted, false},
+		{"owner", "icacls $keyFile /setowner '*" + other + "'", "BG", `/setowner "*S-1-5-32-544"`, true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -420,13 +427,16 @@ func TestIntegration_RejectedKeyFile(t *testing.T) {
 				t.Skip("needs an administrator account")
 			}
 			fix := "; icacls $keyFile " + tt.fixCmd + " | Out-Null"
+			if tt.inSDDL == deleted {
+				fix = "; $f = $keyFile; $a = Get-Acl -LiteralPath $f; " + tt.fixCmd
+			}
 			defer func() {
 				if _, err := conn.runPowerShell(keyFileExpr + fix); err != nil {
 					t.Errorf("failed to restore the key file permissions (manual cleanup may be required): %v", err)
 				}
 			}()
 			before, err := conn.runPowerShell(keyFileExpr + "; " + tt.breakCmd + " | Out-Null" + keyFileStateExpr)
-			if err != nil || !strings.Contains(markerValue(before, "STATE:"), "BG") { // BG は SDDL での Guests
+			if err != nil || !strings.Contains(markerValue(before, "STATE:"), tt.inSDDL) { // BG は SDDL での Guests
 				t.Fatalf("failed to change the key file permissions: %v\noutput:\n%s", err, before)
 			}
 

@@ -93,16 +93,28 @@ func TestBuildDeployScript_ACLPerTarget(t *testing.T) {
 // 鍵ファイルの検査は、重複判定と dry-run の分岐より前にあること。登録済みの鍵でも dry-run でも知らせるため。
 func TestBuildDeployScript_ChecksKeyFileFirst(t *testing.T) {
 	script := buildDeployScript("ssh-ed25519 AAAA test", "ssh-ed25519 AAAA", true)
-	check := strings.Index(script, `Write-Output "KEYFILE_REJECTED:$keyFile"`)
+	check := strings.Index(script, `Write-Marker "KEYFILE_REJECTED:$keyFile"`)
 	if check < 0 || check > strings.Index(script, "$exists = $false") || check > strings.Index(script, "if ($dryRun) {") {
 		t.Errorf("the key file check must come before the duplicate check and the dry-run block\n\nscript:\n%s", script)
+	}
+}
+
+// TestWriteMarker は、コードページに無い文字が化けず、Write-Output の行とも混ざらないことを確かめる。
+func TestWriteMarker(t *testing.T) {
+	const path = `C:\Users\佐々木 é\.ssh`
+	out, err := runLocalPowerShell(t, writeMarkerFunction+"Write-Output 'A:1'\nWrite-Marker 'PATH:"+path+"'\nWrite-Output 'B:2'\n")
+	if err != nil {
+		t.Fatalf("PowerShell failed: %v\noutput:\n%s", err, out)
+	}
+	if got := markerValue(out, "PATH:"); got != path || !hasMarkerLine(out, "A:1") || !hasMarkerLine(out, "B:2") {
+		t.Errorf("path = %q, want %q\noutput:\n%s", got, path, out)
 	}
 }
 
 // TestKeyFileProblems は、所有者と ACE の判定を実際の PowerShell で動かして確かめる。
 func TestKeyFileProblems(t *testing.T) {
 	const system, admins, self, other, other2 = "S-1-5-18", "S-1-5-32-544", "S-1-5-21-1-1001", "S-1-5-21-1-1002", "S-1-5-21-1-1003"
-	const full, readExec, write, appendOnly, deleteOnly = "2032127", "1179817", "1048854", "4", "65536"
+	const full, readExec, write, appendOnly = "2032127", "1179817", "1048854", "4"
 	tests := []struct {
 		name, owner string
 		aces        []string
@@ -114,7 +126,9 @@ func TestKeyFileProblems(t *testing.T) {
 		{"other can write", admins, []string{other + "|" + write}, "KEYFILE_WRITER:" + other},
 		{"other can append", admins, []string{other + "|" + appendOnly}, "KEYFILE_WRITER:" + other},
 		{"other can only read", admins, []string{other + "|" + readExec}, ""},
-		{"other can only delete", admins, []string{other + "|" + deleteOnly}, ""},
+		{"other can delete", admins, []string{other + "|65536"}, "KEYFILE_WRITER:" + other},
+		{"other can change permissions", admins, []string{other + "|262144"}, "KEYFILE_WRITER:" + other},
+		{"other can take ownership", admins, []string{other + "|524288"}, "KEYFILE_WRITER:" + other},
 		{"generic rights are negative numbers", admins, []string{other + "|-2147483648"}, ""},
 		{"same account twice", admins, []string{other + "|" + write, other + "|" + full}, "KEYFILE_WRITER:" + other},
 		{"owner and two accounts", other, []string{other + "|" + full, self + "|" + full, other2 + "|" + full},
@@ -151,14 +165,21 @@ func TestKeyFileRejectedError(t *testing.T) {
 		"Nothing was changed",
 		"unknown account (S-1-5-21-9) owns the file",
 		`icacls "C:\ProgramData\ssh\administrators_authorized_keys" /setowner "*S-1-5-32-544"`,
-		`PC\bob (S-1-5-21-2) can write to the file`,
+		`PC\bob (S-1-5-21-2) can change the file:`,
 		`icacls "C:\ProgramData\ssh\administrators_authorized_keys" /remove:g "*S-1-5-21-2"`,
 		"2.0.1 and earlier",
+		"it removes your own entry",
 	} {
 		if !strings.Contains(admin, want) {
 			t.Errorf("message should contain %q, got:\n%s", want, admin)
 		}
 	}
+	// 削除されたアカウントの SID には icacls が効かない。
+	deleted := keyFileRejectedError("KEYFILE_WRITER:S-1-5-21-9|\r\n" + `KEYFILE_REJECTED:C:\Users\O'Neil\.ssh\authorized_keys`).Error()
+	if want := `$f = 'C:\Users\O''Neil\.ssh\authorized_keys'; $a = Get-Acl -LiteralPath $f; $a.PurgeAccessRules([Security.Principal.SecurityIdentifier]'S-1-5-21-9');`; !strings.Contains(deleted, want) || strings.Contains(deleted, "icacls") {
+		t.Errorf("message should use PowerShell for an unknown account, got:\n%s", deleted)
+	}
+
 	user := keyFileRejectedError("KEYFILE_WRITER:S-1-5-21-2|PC\\bob\r\n" + `KEYFILE_REJECTED:C:\Users\a\.ssh\authorized_keys`).Error()
 	if strings.Contains(user, "2.0.1 and earlier") {
 		t.Errorf("earlier versions did not cause this for a user's own file, got:\n%s", user)
@@ -329,7 +350,7 @@ func TestBuildDeployScript_ExistingKeyStillAppliesACL(t *testing.T) {
 	guardIdx := strings.Index(script, "if (-not $exists) {")
 	appendIdx := strings.Index(script, "[System.IO.File]::AppendAllText")
 	fileAclIdx := strings.Index(script, "& icacls $keyFile")
-	existsMarkerIdx := strings.Index(script, `Write-Output "KEY_ALREADY_EXISTS:$keyFile"`)
+	existsMarkerIdx := strings.Index(script, `Write-Marker "KEY_ALREADY_EXISTS:$keyFile"`)
 	if guardIdx < 0 || appendIdx < guardIdx {
 		t.Errorf("append must be guarded by if (-not $exists)\n\nscript:\n%s", script)
 	}
@@ -344,8 +365,8 @@ func TestBuildDeployScript_ResultMarkersCarryKeyFile(t *testing.T) {
 	script := buildDeployScript("ssh-ed25519 AAAA test", "ssh-ed25519 AAAA", false)
 
 	for _, want := range []string{
-		`Write-Output "KEY_ALREADY_EXISTS:$keyFile"`,
-		`Write-Output "KEY_DEPLOYED:$keyFile"`,
+		`Write-Marker "KEY_ALREADY_EXISTS:$keyFile"`,
+		`Write-Marker "KEY_DEPLOYED:$keyFile"`,
 	} {
 		if !strings.Contains(script, want) {
 			t.Errorf("script should contain %q\n\nscript:\n%s", want, script)
