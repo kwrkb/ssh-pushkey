@@ -399,6 +399,17 @@ Windows の実機（`OpenSSH_for_Windows_10.4`）にも、鍵でログインし�
 | 同じ鍵での再実行 | 登録済みと判定し、行は増えない |
 | `.ssh` と鍵ファイルの ACL | 配置の前後で同じ |
 
+#### v2.1.0 の確認用コマンド（2027-01-02）
+
+配布した v2.1.0 の darwin/arm64 バイナリ（macOS 26.6.2、OpenSSH 10.3p1）で、同じ実機に同じアカウントで使い捨ての ED25519 の鍵を配置し、
+最後に表示された `ssh -v` のコマンドをそのまま zsh で実行した。ログインは鍵で行い、`-o BatchMode=yes -o ConnectTimeout=10` を付けた。
+
+| 確かめたこと | 結果 |
+|---|---|
+| 配置した後 | `Offering public key:` の次の行に `Server accepts key:` が出て、指紋は案内と同じ |
+| 鍵の行を消した後 | `Offering public key:` は出るが `Server accepts key:` は出ず、`Permission denied` で終わる |
+| `.ssh` と鍵ファイルの ACL | 配置し、鍵の行を消した後も、配置前と同じ |
+
 ### Windows のクライアント（2027-01-02）
 
 Scoop で入れた v2.0.1 を、Windows 11 の各シェルから手で実行した。接続先は同じ PC の sshd（`OpenSSH_for_Windows_10.4`）で、
