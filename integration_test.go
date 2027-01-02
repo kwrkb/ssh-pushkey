@@ -453,9 +453,16 @@ func TestIntegration_KeyFileEncoding(t *testing.T) {
 			// 案内したコマンドをエラー文から取り出して、そのまま動かす。
 			_, fix, _ := strings.Cut(rejected.Error(), "$f = ")
 			fix, _, _ = strings.Cut(fix, "\n")
-			out, err := conn.runPowerShell("$f = " + fix + "; Remove-Item -Path \"$f.*.bak\"; " + keyFileExpr + keyFileStateExpr)
+			// 後片付けでは、このコマンドが作った控えだけを消す。元からある控えには触らない。
+			out, err := conn.runPowerShell(keyFileExpr + "; $old = @(Get-ChildItem \"$keyFile.*.bak\" | ForEach-Object { $_.FullName })" +
+				"; $f = " + fix +
+				"; $new = @(Get-ChildItem \"$f.*.bak\" | Where-Object { $old -notcontains $_.FullName })" +
+				"; Write-Output \"NEW_BACKUPS:$($new.Count)\"; $new | Remove-Item" + keyFileStateExpr)
 			if err != nil {
 				t.Fatalf("the suggested command failed: %v", err)
+			}
+			if !hasMarkerLine(out, "NEW_BACKUPS:1") {
+				t.Errorf("the suggested command should create one backup\noutput:\n%s", out)
 			}
 			_, aclBefore, _ := strings.Cut(markerValue(before, "STATE:"), " ")
 			_, aclAfter, _ := strings.Cut(markerValue(out, "STATE:"), " ")
