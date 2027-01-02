@@ -135,7 +135,7 @@ func TestKeyFileProblems(t *testing.T) {
 			"KEYFILE_OWNER:" + other + " KEYFILE_WRITER:" + other + " KEYFILE_WRITER:" + other2},
 	}
 	var sb strings.Builder
-	sb.WriteString("$ErrorActionPreference = 'Stop'\n" + keyFileCheckFunction)
+	sb.WriteString("$ErrorActionPreference = 'Stop'\n" + keyFileCheckFunctions)
 	for i, tt := range tests {
 		aces := "@()"
 		if len(tt.aces) > 0 {
@@ -143,6 +143,34 @@ func TestKeyFileProblems(t *testing.T) {
 		}
 		fmt.Fprintf(&sb, "Write-Output ('CASE%d:[' + (@(Get-KeyFileProblems '%s' %s @('%s', '%s', '%s')) -join ' ') + ']')\n",
 			i, tt.owner, aces, system, admins, self)
+	}
+	out, err := runLocalPowerShell(t, sb.String())
+	if err != nil {
+		t.Fatalf("PowerShell failed: %v\noutput:\n%s", err, out)
+	}
+	for i, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := markerValue(out, fmt.Sprintf("CASE%d:", i)); got != "["+tt.want+"]" {
+				t.Errorf("got %s, want [%s]", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestKeyFileEncodingProblem(t *testing.T) {
+	tests := []struct{ name, bytes, want string }{
+		{"UTF-16LE", "0xFF,0xFE,0x73,0x00", "KEYFILE_ENCODING:UTF-16LE"},
+		{"UTF-16BE", "0xFE,0xFF,0x00,0x73", "KEYFILE_ENCODING:UTF-16BE"},
+		{"only the BOM", "0xFF,0xFE", "KEYFILE_ENCODING:UTF-16LE"},
+		{"UTF-8 with BOM", "0xEF,0xBB,0xBF,0x73", ""},
+		{"UTF-8", "0x73,0x73,0x68", ""},
+		{"one byte", "0xFF", ""},
+		{"empty", "", ""},
+	}
+	var sb strings.Builder
+	sb.WriteString("$ErrorActionPreference = 'Stop'\n" + keyFileCheckFunctions)
+	for i, tt := range tests {
+		fmt.Fprintf(&sb, "Write-Output ('CASE%d:[' + (@(Get-KeyFileEncodingProblem ([byte[]]@(%s))) -join ' ') + ']')\n", i, tt.bytes)
 	}
 	out, err := runLocalPowerShell(t, sb.String())
 	if err != nil {
@@ -165,7 +193,7 @@ func TestKeyFileRejectedError(t *testing.T) {
 		"Nothing was changed",
 		"unknown account (S-1-5-21-9) owns the file",
 		`icacls "C:\ProgramData\ssh\administrators_authorized_keys" /setowner "*S-1-5-32-544"`,
-		`PC\bob (S-1-5-21-2) can change the file:`,
+		`PC\bob (S-1-5-21-2) can change the file. As an administrator, run:`,
 		`icacls "C:\ProgramData\ssh\administrators_authorized_keys" /remove:g "*S-1-5-21-2"`,
 		"2.0.1 and earlier",
 		"it removes your own entry",
@@ -183,6 +211,16 @@ func TestKeyFileRejectedError(t *testing.T) {
 	user := keyFileRejectedError("KEYFILE_WRITER:S-1-5-21-2|PC\\bob\r\n" + `KEYFILE_REJECTED:C:\Users\a\.ssh\authorized_keys`).Error()
 	if strings.Contains(user, "2.0.1 and earlier") {
 		t.Errorf("earlier versions did not cause this for a user's own file, got:\n%s", user)
+	}
+
+	encoding := keyFileRejectedError("KEYFILE_ENCODING:UTF-16LE|\r\n" + `KEYFILE_REJECTED:C:\Users\O'Neil\.ssh\authorized_keys`).Error()
+	for _, want := range []string{"encoded in UTF-16LE,", "yyyyMMddHHmmss).bak\" -ErrorAction Stop;", `$f = 'C:\Users\O''Neil\.ssh\authorized_keys';`} {
+		if !strings.Contains(encoding, want) {
+			t.Errorf("message should contain %q, got:\n%s", want, encoding)
+		}
+	}
+	if strings.Contains(encoding, "account") {
+		t.Errorf("an encoding problem is not about accounts, got:\n%s", encoding)
 	}
 }
 
@@ -261,7 +299,6 @@ func TestBuildDeployScript_DryRun(t *testing.T) {
 	}
 	for _, sideEffect := range []string{
 		"[System.IO.File]::AppendAllText",
-		"[System.IO.File]::ReadAllBytes",
 		"icacls",
 		"New-Item",
 	} {

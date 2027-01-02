@@ -116,14 +116,20 @@ const writeMarkerFunction = `function Write-Marker([string]$s) {
 }
 `
 
-// keyFileCheckFunction は、sshd が鍵ファイルごと無視する原因になる所有者と ACE を返す PowerShell 関数。
+// keyFileCheckFunctions は、sshd が鍵を受け付けない原因を鍵ファイルから探す PowerShell 関数。
+//
+// Get-KeyFileProblems は、sshd が鍵ファイルごと無視する原因になる所有者と ACE を返す。
 // sshd（Win32-OpenSSH の check_secure_file_permission）と同じく、信頼する主体以外が所有しているか、
 // 変更を許可されていれば拒否の対象とする。0xD0116 は sshd が見る権限（FILE_WRITE_DATA,
 // FILE_APPEND_DATA, FILE_WRITE_EA, FILE_WRITE_ATTRIBUTES, DELETE, WRITE_DAC, WRITE_OWNER）。
 // 後の 3 つを見るのは OpenSSH 10.4 からだが、版に関わらず対象にする。サーバーの更新でログインできなく
 // なるうえ、その権限があれば結局ファイルを変えられる。ホストの状態に触らないので、手元の
 // PowerShell で動かしてテストできる。$aces は許可 ACE を "<SID>|<アクセスマスク>" で並べたもの。
-const keyFileCheckFunction = `function Get-KeyFileProblems([string]$owner, [string[]]$aces, [string[]]$trusted) {
+//
+// Get-KeyFileEncodingProblem は、先頭のバイトから UTF-16 を見分ける（Windows PowerShell 5.1 の > が
+// 作る）。sshd は UTF-16 を読めないが、Get-Content は読めるので、重複判定では登録済みに見える。
+// UTF-8 の BOM は sshd が読み飛ばすので、問題にしない。
+const keyFileCheckFunctions = `function Get-KeyFileProblems([string]$owner, [string[]]$aces, [string[]]$trusted) {
   if ($trusted -notcontains $owner) { Write-Output "KEYFILE_OWNER:$owner" }
   $seen = @()
   foreach ($ace in $aces) {
@@ -133,9 +139,14 @@ const keyFileCheckFunction = `function Get-KeyFileProblems([string]$owner, [stri
     Write-Output "KEYFILE_WRITER:$sid"
   }
 }
+function Get-KeyFileEncodingProblem([byte[]]$bytes) {
+  if ($bytes.Length -lt 2) { return }
+  if ($bytes[0] -eq 0xFF -and $bytes[1] -eq 0xFE) { Write-Output 'KEYFILE_ENCODING:UTF-16LE' }
+  if ($bytes[0] -eq 0xFE -and $bytes[1] -eq 0xFF) { Write-Output 'KEYFILE_ENCODING:UTF-16BE' }
+}
 `
 
-// keyFileCheck は、既存の鍵ファイルが sshd に無視される状態なら、何も変更せずに終了する。
+// keyFileCheck は、既存の鍵ファイルの鍵を sshd が受け付けない状態なら、何も変更せずに終了する。
 // 鍵を足しても登録済みでも、成功と表示したのにログインできないことになるため。
 // 管理者が意図して付けた ACE かもしれないので、取り除かずに知らせる。
 //
@@ -148,7 +159,8 @@ if (Test-Path $keyFile) {
   $aces = @($acl.GetAccessRules($true, $false, $sidType) | Where-Object { $_.AccessControlType -eq 'Allow' } |
     ForEach-Object { $_.IdentityReference.Value + '|' + [int]$_.FileSystemRights })
   $trusted = @('S-1-5-18', 'S-1-5-32-544', 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464', $userSid)
-  $problems = @(Get-KeyFileProblems $acl.GetOwner($sidType).Value $aces $trusted)
+  $problems = @(Get-KeyFileEncodingProblem ([System.IO.File]::ReadAllBytes($keyFile))) +
+    @(Get-KeyFileProblems $acl.GetOwner($sidType).Value $aces $trusted)
   if ($problems.Count -gt 0) {
     foreach ($p in $problems) {
       $name = ''
@@ -182,7 +194,7 @@ func buildDeployScript(pubKey, keyBlob string, dryRun bool) string {
 	sb.WriteString(writeMarkerFunction)
 	sb.WriteString(targetFunctions)
 	sb.WriteString(targetDecision)
-	sb.WriteString(keyFileCheckFunction)
+	sb.WriteString(keyFileCheckFunctions)
 	sb.WriteString(`if ($isAdmin) {
   $keyFile = 'C:\ProgramData\ssh\administrators_authorized_keys'
   $sshDir = 'C:\ProgramData\ssh'
@@ -349,27 +361,36 @@ func hasMarkerLine(output, marker string) bool {
 	return false
 }
 
-// keyFileRejectedError は、sshd に無視される鍵ファイルについて、原因の主体ごとに直し方を示すエラーを返す。
+// keyFileRejectedError は、sshd が受け付けない鍵ファイルについて、原因ごとに直し方を示すエラーを返す。
 func keyFileRejectedError(output string) error {
 	path := markerValue(output, "KEYFILE_REJECTED:")
 	var sb strings.Builder
-	fmt.Fprintf(&sb, "sshd would not accept your key from %s because of its permissions. Nothing was changed.\n", path)
-	sb.WriteString("If the access below is not intended, run the command on the server as an administrator, then try again:")
+	fmt.Fprintf(&sb, "sshd would not accept your key from %s. Nothing was changed.\n", path)
+	sb.WriteString("Fix the following on the server, then try again:")
+	byAccount := false
 	for _, line := range strings.Split(output, "\n") {
 		marker, value, _ := strings.Cut(strings.TrimSpace(line), ":")
-		sid, name, _ := strings.Cut(value, "|")
+		sid, name, _ := strings.Cut(value, "|") // KEYFILE_ENCODING では、SID の代わりに文字コードが入る
 		unknown := name == ""
 		if unknown {
 			name = "unknown account"
 		}
 		switch marker {
+		case "KEYFILE_ENCODING":
+			// 変換で壊れる行があり得るので、以前の控えを上書きせず、控えを作れなければ変換しない。
+			fmt.Fprintf(&sb, "\n  - the file is encoded in %s, which sshd cannot read. In PowerShell, back it up and convert it to UTF-8:\n"+
+				"      $f = '%s'; Copy-Item -LiteralPath $f \"$f.$(Get-Date -Format yyyyMMddHHmmss).bak\" -ErrorAction Stop; [IO.File]::WriteAllText($f, [IO.File]::ReadAllText($f))\n"+
+				"    Then check the keys in the file: lines added in another encoding do not survive the conversion.",
+				sid, escapePowerShellSingleQuoted(path))
 		case "KEYFILE_OWNER":
-			fmt.Fprintf(&sb, "\n  - %s (%s) owns the file:\n      icacls \"%s\" /setowner \"*S-1-5-32-544\"", name, sid, path)
+			byAccount = true
+			fmt.Fprintf(&sb, "\n  - %s (%s) owns the file. As an administrator, run:\n      icacls \"%s\" /setowner \"*S-1-5-32-544\"", name, sid, path)
 		case "KEYFILE_WRITER":
-			fmt.Fprintf(&sb, "\n  - %s (%s) can change the file", name, sid)
+			byAccount = true
+			fmt.Fprintf(&sb, "\n  - %s (%s) can change the file. As an administrator, run", name, sid)
 			if unknown {
 				// 削除されたアカウントなど、名前に解決できない SID の ACE を icacls は取り除けない（1332 で失敗する）。
-				fmt.Fprintf(&sb, " (in PowerShell):\n      $f = '%s'; $a = Get-Acl -LiteralPath $f; "+
+				fmt.Fprintf(&sb, " in PowerShell:\n      $f = '%s'; $a = Get-Acl -LiteralPath $f; "+
 					"$a.PurgeAccessRules([Security.Principal.SecurityIdentifier]'%s'); Set-Acl -LiteralPath $f $a",
 					escapePowerShellSingleQuoted(path), sid)
 			} else {
@@ -377,7 +398,7 @@ func keyFileRejectedError(output string) error {
 			}
 		}
 	}
-	if strings.HasSuffix(path, `\administrators_authorized_keys`) {
+	if byAccount && strings.HasSuffix(path, `\administrators_authorized_keys`) {
 		sb.WriteString("\nssh-pushkey 2.0.1 and earlier gave write access to each administrator who deployed a key. " +
 			"If you did so too, run ssh-pushkey again after the fix: it removes your own entry, which locks out the others.")
 	}
