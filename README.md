@@ -142,7 +142,20 @@ See [CHANGELOG.md](CHANGELOG.md) for the details of each version.
 
 ### Check for leftover access of administrators
 
-This also applies to servers with a single administrator. Run the commands on the server as an administrator.
+This also applies to servers with a single administrator. Run [this script](scripts/leftover-admin-access.ps1) on the server, in PowerShell opened as an administrator. It only reports what it finds and changes nothing.
+
+```powershell
+Invoke-WebRequest -UseBasicParsing https://raw.githubusercontent.com/kwrkb/ssh-pushkey/master/scripts/leftover-admin-access.ps1 -OutFile leftover-admin-access.ps1
+powershell -ExecutionPolicy Bypass -File .\leftover-admin-access.ps1
+```
+
+To remove the access shown as `found`, add `-Remove`. The script asks before it removes each entry. It looks only for entries of the kind earlier versions left, and never touches `SYSTEM`, `Administrators` or `Authenticated Users`. If it shows access that was granted on purpose, answer `N` to keep it.
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\leftover-admin-access.ps1 -Remove
+```
+
+#### Without the script
 
 1. Show the current permissions.
 

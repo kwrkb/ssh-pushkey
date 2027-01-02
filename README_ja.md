@@ -140,7 +140,20 @@ go install github.com/kwrkb/ssh-pushkey/v2@latest        # go install で入れ�
 
 ### 管理者個人の権限が残っていないか調べる
 
-管理者が 1 人だけのサーバーでも残っている。サーバー上で、管理者として実行する。
+管理者が 1 人だけのサーバーでも残っている。サーバー上の、管理者として開いた PowerShell で[スクリプト](scripts/leftover-admin-access.ps1)を実行する。調べて表示するだけで、何も変更しない。
+
+```powershell
+Invoke-WebRequest -UseBasicParsing https://raw.githubusercontent.com/kwrkb/ssh-pushkey/master/scripts/leftover-admin-access.ps1 -OutFile leftover-admin-access.ps1
+powershell -ExecutionPolicy Bypass -File .\leftover-admin-access.ps1
+```
+
+`found` と表示された権限を消すには、`-Remove` を付ける。1 件ずつ確認してから消す。以前の版が残した形の権限だけが対象で、`SYSTEM`・`Administrators`・`Authenticated Users` には触れない。会社などで意図して付けた権限が表示されたら、`N` と答えて残す。
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\leftover-admin-access.ps1 -Remove
+```
+
+#### スクリプトを使わない場合
 
 1. 今の権限を表示する。
 
