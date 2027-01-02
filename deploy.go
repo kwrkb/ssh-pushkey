@@ -105,6 +105,62 @@ $isAdmin = @('sshd-t-admin', 'config-admin') -contains $reason
 Write-Output "TARGET_REASON:$reason"
 `
 
+// writeMarkerFunction は、パスやアカウント名を含む行を UTF-8 で出す PowerShell 関数。Write-Output は
+// サーバーのコードページで出力するので、日本語のユーザー名などが化け、表示した直し方のコマンドも
+// 動かなくなる。[Console]::OutputEncoding を途中で変えても、すでに出力を始めていると効かない。
+const writeMarkerFunction = `function Write-Marker([string]$s) {
+  $b = [System.Text.Encoding]::UTF8.GetBytes($s + "` + "`n" + `")
+  $o = [System.Console]::OpenStandardOutput()
+  $o.Write($b, 0, $b.Length)
+  $o.Flush()
+}
+`
+
+// keyFileCheckFunction は、sshd が鍵ファイルごと無視する原因になる所有者と ACE を返す PowerShell 関数。
+// sshd（Win32-OpenSSH の check_secure_file_permission）と同じく、信頼する主体以外が所有しているか、
+// 変更を許可されていれば拒否の対象とする。0xD0116 は sshd が見る権限（FILE_WRITE_DATA,
+// FILE_APPEND_DATA, FILE_WRITE_EA, FILE_WRITE_ATTRIBUTES, DELETE, WRITE_DAC, WRITE_OWNER）。
+// 後の 3 つを見るのは OpenSSH 10.4 からだが、版に関わらず対象にする。サーバーの更新でログインできなく
+// なるうえ、その権限があれば結局ファイルを変えられる。ホストの状態に触らないので、手元の
+// PowerShell で動かしてテストできる。$aces は許可 ACE を "<SID>|<アクセスマスク>" で並べたもの。
+const keyFileCheckFunction = `function Get-KeyFileProblems([string]$owner, [string[]]$aces, [string[]]$trusted) {
+  if ($trusted -notcontains $owner) { Write-Output "KEYFILE_OWNER:$owner" }
+  $seen = @()
+  foreach ($ace in $aces) {
+    $sid, $mask = $ace -split '\|'
+    if (([int]$mask -band 0xD0116) -eq 0 -or $trusted -contains $sid -or $seen -contains $sid) { continue }
+    $seen += $sid
+    Write-Output "KEYFILE_WRITER:$sid"
+  }
+}
+`
+
+// keyFileCheck は、既存の鍵ファイルが sshd に無視される状態なら、何も変更せずに終了する。
+// 鍵を足しても登録済みでも、成功と表示したのにログインできないことになるため。
+// 管理者が意図して付けた ACE かもしれないので、取り除かずに知らせる。
+//
+// 継承した ACE は、後の /inheritance:r で外れるので数えない。実行したユーザー本人は、管理者用の
+// ファイルでも数えない。本人の ACE と所有権は後で取り除く。S-1-5-80-... は TrustedInstaller。
+const keyFileCheck = `$userSid = ([System.Security.Principal.WindowsIdentity]::GetCurrent()).User.Value
+if (Test-Path $keyFile) {
+  $sidType = [System.Security.Principal.SecurityIdentifier]
+  $acl = Get-Acl -LiteralPath $keyFile
+  $aces = @($acl.GetAccessRules($true, $false, $sidType) | Where-Object { $_.AccessControlType -eq 'Allow' } |
+    ForEach-Object { $_.IdentityReference.Value + '|' + [int]$_.FileSystemRights })
+  $trusted = @('S-1-5-18', 'S-1-5-32-544', 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464', $userSid)
+  $problems = @(Get-KeyFileProblems $acl.GetOwner($sidType).Value $aces $trusted)
+  if ($problems.Count -gt 0) {
+    foreach ($p in $problems) {
+      $name = ''
+      try { $name = $sidType::new(($p -split ':', 2)[1]).Translate([System.Security.Principal.NTAccount]).Value } catch { }
+      Write-Marker "$p|$name"
+    }
+    Write-Marker "KEYFILE_REJECTED:$keyFile"
+    exit 1
+  }
+}
+`
+
 // buildDeployScript は、配置先の判定から鍵の配置までを行う PowerShell スクリプトを生成する。
 // keyBlob は重複判定用の鍵本体（type + base64、コメント除去済み）。
 // dryRun=true の場合は配置先パスと重複判定だけを出力し、書き込み・ACL 設定・
@@ -123,8 +179,10 @@ func buildDeployScript(pubKey, keyBlob string, dryRun bool) string {
 	// 他の OS の PowerShell に "powershell" の名前でつながった場合に、何も変えずに止まる。
 	sb.WriteString("if ($env:OS -ne 'Windows_NT') { Write-Output 'NOT_WINDOWS'; exit 1 }\n")
 
+	sb.WriteString(writeMarkerFunction)
 	sb.WriteString(targetFunctions)
 	sb.WriteString(targetDecision)
+	sb.WriteString(keyFileCheckFunction)
 	sb.WriteString(`if ($isAdmin) {
   $keyFile = 'C:\ProgramData\ssh\administrators_authorized_keys'
   $sshDir = 'C:\ProgramData\ssh'
@@ -133,6 +191,8 @@ func buildDeployScript(pubKey, keyBlob string, dryRun bool) string {
   $sshDir = Join-Path $env:USERPROFILE '.ssh'
 }
 `)
+
+	sb.WriteString(keyFileCheck)
 
 	// 重複チェック（読み取りのみ。dry-run でも本番でも先に評価する）。
 	// 鍵 blob（type + base64）のみで比較し、コメント差異があっても同一鍵を検知する。
@@ -171,7 +231,7 @@ if (Test-Path $keyFile) {
 
 	// dry-run: 配置先と重複状態だけを報告して終了（書き込み・ディレクトリ作成なし）
 	sb.WriteString("if ($dryRun) {\n")
-	sb.WriteString("  Write-Output \"DRY_RUN_TARGET:$keyFile\"\n")
+	sb.WriteString("  Write-Marker \"DRY_RUN_TARGET:$keyFile\"\n")
 	sb.WriteString("  if ($exists) { Write-Output 'DRY_RUN_DUP:True' } else { Write-Output 'DRY_RUN_DUP:False' }\n")
 	sb.WriteString("  exit 0\n")
 	sb.WriteString("}\n")
@@ -212,20 +272,33 @@ if (Test-Path $keyFile) {
 	// 「継承できる ACE」で置き換わる。一般ユーザー側で継承しない ACE だけを付けると、.ssh に
 	// 元からあった known_hosts・config・秘密鍵などの ACE が空になり、持ち主も読めなくなる。
 	// そのため一般ユーザー側の .ssh には (OI)(CI) を付け、同じ 3 主体を中のファイルにも継承させる。
-	// 管理者側の C:\ProgramData\ssh は OpenSSH のインストール時に継承できる ACE を明示的に持って
-	// おり、ここで (OI)(CI) を付けると、管理者個人の ACE が sshd_config など継承している中のファイルにまで広がる。
-	// 管理者側は従来どおり継承しない ACE だけを付ける。
-	sb.WriteString("$ErrorActionPreference = 'Continue'\n")
-	sb.WriteString("$userSid = ([System.Security.Principal.WindowsIdentity]::GetCurrent()).User.Value\n")
-	sb.WriteString("$dirAce = if ($isAdmin) { '(F)' } else { '(OI)(CI)(F)' }\n")
-	sb.WriteString("$aclOut = & icacls $sshDir /inheritance:r /grant \"*S-1-5-18:$dirAce\" /grant \"*S-1-5-32-544:$dirAce\" /grant \"*${userSid}:$dirAce\" 2>&1\n")
-	sb.WriteString("if ($LASTEXITCODE -ne 0) { Write-Output \"ACL_SET_FAILED_DIR|$aclOut\"; exit 1 }\n")
-	sb.WriteString("$fileAclOut = & icacls $keyFile /inheritance:r /grant '*S-1-5-18:(F)' /grant '*S-1-5-32-544:(F)' /grant \"*${userSid}:(F)\" 2>&1\n")
-	sb.WriteString("if ($LASTEXITCODE -ne 0) { Write-Output \"ACL_SET_FAILED_FILE|$fileAclOut\"; exit 1 }\n")
+	//
+	// 管理者側の鍵ファイルは管理者全員で共有する。sshd は、ログインする本人以外の個人に書き込みを
+	// 許す ACE があるとファイルごと無視するので、実行した管理者の ACE を付けると他の管理者が鍵で
+	// ログインできなくなる（Issue #50）。SYSTEM と Administrators だけに許可し、以前の版が付けた
+	// 本人の ACE と、本人の所有権は取り除く。C:\ProgramData\ssh 自体の ACL は OpenSSH の
+	// インストール時に設定されるので、変更しない。
+	sb.WriteString(`$ErrorActionPreference = 'Continue'
+if ($isAdmin) {
+  $fileAclOut = & icacls $keyFile /inheritance:r /grant '*S-1-5-18:(F)' /grant '*S-1-5-32-544:(F)' 2>&1
+  if ($LASTEXITCODE -ne 0) { Write-Output "ACL_SET_FAILED_FILE|$fileAclOut"; exit 1 }
+  $fileAclOut = & icacls $keyFile /remove:g "*${userSid}" 2>&1
+  if ($LASTEXITCODE -ne 0) { Write-Output "ACL_SET_FAILED_FILE|$fileAclOut"; exit 1 }
+  if ((Get-Acl -LiteralPath $keyFile).GetOwner([System.Security.Principal.SecurityIdentifier]).Value -eq $userSid) {
+    $fileAclOut = & icacls $keyFile /setowner '*S-1-5-32-544' 2>&1
+    if ($LASTEXITCODE -ne 0) { Write-Output "ACL_SET_FAILED_FILE|$fileAclOut"; exit 1 }
+  }
+} else {
+  $aclOut = & icacls $sshDir /inheritance:r /grant '*S-1-5-18:(OI)(CI)(F)' /grant '*S-1-5-32-544:(OI)(CI)(F)' /grant "*${userSid}:(OI)(CI)(F)" 2>&1
+  if ($LASTEXITCODE -ne 0) { Write-Output "ACL_SET_FAILED_DIR|$aclOut"; exit 1 }
+  $fileAclOut = & icacls $keyFile /inheritance:r /grant '*S-1-5-18:(F)' /grant '*S-1-5-32-544:(F)' /grant "*${userSid}:(F)" 2>&1
+  if ($LASTEXITCODE -ne 0) { Write-Output "ACL_SET_FAILED_FILE|$fileAclOut"; exit 1 }
+}
+`)
 
 	// dry-run と同様、実際の配置先パスをマーカーに付けて返す
 	// （非 Admin 時の $env:USERPROFILE 展開結果は Go 側では分からないため）。
-	sb.WriteString("if ($exists) { Write-Output \"KEY_ALREADY_EXISTS:$keyFile\" } else { Write-Output \"KEY_DEPLOYED:$keyFile\" }\n")
+	sb.WriteString("if ($exists) { Write-Marker \"KEY_ALREADY_EXISTS:$keyFile\" } else { Write-Marker \"KEY_DEPLOYED:$keyFile\" }\n")
 
 	return sb.String()
 }
@@ -274,6 +347,41 @@ func hasMarkerLine(output, marker string) bool {
 		}
 	}
 	return false
+}
+
+// keyFileRejectedError は、sshd に無視される鍵ファイルについて、原因の主体ごとに直し方を示すエラーを返す。
+func keyFileRejectedError(output string) error {
+	path := markerValue(output, "KEYFILE_REJECTED:")
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "sshd would not accept your key from %s because of its permissions. Nothing was changed.\n", path)
+	sb.WriteString("If the access below is not intended, run the command on the server as an administrator, then try again:")
+	for _, line := range strings.Split(output, "\n") {
+		marker, value, _ := strings.Cut(strings.TrimSpace(line), ":")
+		sid, name, _ := strings.Cut(value, "|")
+		unknown := name == ""
+		if unknown {
+			name = "unknown account"
+		}
+		switch marker {
+		case "KEYFILE_OWNER":
+			fmt.Fprintf(&sb, "\n  - %s (%s) owns the file:\n      icacls \"%s\" /setowner \"*S-1-5-32-544\"", name, sid, path)
+		case "KEYFILE_WRITER":
+			fmt.Fprintf(&sb, "\n  - %s (%s) can change the file", name, sid)
+			if unknown {
+				// 削除されたアカウントなど、名前に解決できない SID の ACE を icacls は取り除けない（1332 で失敗する）。
+				fmt.Fprintf(&sb, " (in PowerShell):\n      $f = '%s'; $a = Get-Acl -LiteralPath $f; "+
+					"$a.PurgeAccessRules([Security.Principal.SecurityIdentifier]'%s'); Set-Acl -LiteralPath $f $a",
+					escapePowerShellSingleQuoted(path), sid)
+			} else {
+				fmt.Fprintf(&sb, ":\n      icacls \"%s\" /remove:g \"*%s\"", path, sid)
+			}
+		}
+	}
+	if strings.HasSuffix(path, `\administrators_authorized_keys`) {
+		sb.WriteString("\nssh-pushkey 2.0.1 and earlier gave write access to each administrator who deployed a key. " +
+			"If you did so too, run ssh-pushkey again after the fix: it removes your own entry, which locks out the others.")
+	}
+	return errors.New(sb.String())
 }
 
 // printDryRunResult は dry-run スクリプト出力から配置先と重複状態を表示する。
@@ -344,6 +452,8 @@ func DeployKey(conn *sshConn, pubKey string, dryRun bool) error {
 
 	// exit 1 でエラーが返る場合もマーカーを優先チェック
 	switch {
+	case hasMarkerLine(result, "KEYFILE_REJECTED:"):
+		return keyFileRejectedError(result)
 	case hasMarkerLine(result, "ACL_SET_FAILED_DIR"):
 		return fmt.Errorf("failed to set directory ACL: %s", extractAclErrorDetail(result, "ACL_SET_FAILED_DIR"))
 	case hasMarkerLine(result, "ACL_SET_FAILED_FILE"):

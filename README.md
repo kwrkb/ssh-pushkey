@@ -105,7 +105,7 @@ ssh-pushkey -i ~/.ssh/new.pub -o IdentityFile=~/.ssh/old -o IdentitiesOnly=yes u
 2. Detects whether the user is in the Administrators group
 3. Checks whether sshd uses `administrators_authorized_keys` for this connection
 4. Writes the public key in BOM-less UTF-8 to the appropriate file
-5. Sets ACL on both the `.ssh` directory and key file via `icacls` using well-known SIDs (`SYSTEM`, `Administrators`, current user)
+5. Sets ACL via `icacls` using well-known SIDs: `SYSTEM`, `Administrators` and the current user on your `.ssh` directory and key file, or only `SYSTEM` and `Administrators` on `administrators_authorized_keys`
 
 | User type | Key destination |
 |-----------|-----------------|
@@ -125,6 +125,10 @@ Use `--insecure` to skip host key verification. **This is not recommended** as i
 ### ACL handling
 
 ACL entries use well-known SIDs (`S-1-5-18` for SYSTEM, `S-1-5-32-544` for Administrators) instead of localized group names, ensuring correct behavior on non-English Windows installations and domain environments.
+
+sshd does not accept your key from a file that is owned by, or can be changed by, any account other than you, `SYSTEM`, `Administrators` and `TrustedInstaller`. If the key file is in that state, the tool changes nothing, lists the accounts with the commands that fix it, and exits with an error.
+
+**Several administrators on one server:** versions up to 2.0.1 gave each administrator who deployed a key personal write access to the shared `administrators_authorized_keys`, which locks the *other* administrators out of key login. Deploy again with a newer version. If other administrators still have an entry, it changes nothing and lists them with the commands that remove them. Once those are gone, **deploy once more**: that run removes your own entry. Those versions also left the same entries on `C:\ProgramData\ssh`. They do not block logins, and the tool leaves that directory alone. To remove one, run `icacls "C:\ProgramData\ssh" /remove:g "<DOMAIN or PC name>\<user>"` as an administrator. `icacls` cannot remove the entry of a deleted account; use the Security tab in the folder's properties for that.
 
 ## Build
 
@@ -172,6 +176,7 @@ Integration tests connect to a real Windows OpenSSH server. They are gated behin
 | `SSH_TEST_USER` | Yes | SSH username |
 | `SSH_TEST_PASSWORD` | Yes | SSH password (use `read -rs` to set) |
 | `SSH_TEST_EXPECT_KEYFILE` | Yes | Key file that sshd on the test host uses for this account: `admin` (`administrators_authorized_keys`) or `user` (`%USERPROFILE%\.ssh\authorized_keys`). The tests compare the tool's own decision against this value, so set it from the host's `sshd_config`, not from what the tool reports |
+| `SSH_TEST_USER2` | No | Another administrator on the test host. When set, the tests check that this account can also log in with a key deployed to `administrators_authorized_keys` |
 | `SSH_TEST_PORT` | No | SSH port (default: 22) |
 | `SSH_TEST_PUBKEY` | No | Path to public key (default: `~/.ssh/id_ed25519.pub`) |
 
