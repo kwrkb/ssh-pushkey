@@ -44,7 +44,7 @@ $iso = "C:\Users\<you>\Downloads\<Win11_xxx_English_x64>.iso"
 
 New-VM -Name $vm -Generation 2 -MemoryStartupBytes 4GB `
   -NewVHDPath "C:\Hyper-V\$vm.vhdx" -NewVHDSizeBytes 64GB -SwitchName "Default Switch"
-Set-VMProcessor -VMName $vm -Count 2
+Set-VMProcessor -VMName $vm -Count 8   # 2 だと統合テストが CPU 待ちになる（下の「所要時間」）
 Set-VMMemory -VMName $vm -DynamicMemoryEnabled $false   # インストーラの 4GB 要件チェック対策
 
 # Windows 11 は TPM 2.0 必須
@@ -227,6 +227,13 @@ Remove-Item -LiteralPath $d -Force
 
 ACE が空のファイルも持ち主は ACL を付け直せるので、付け直してから消す。`icacls /reset` は親に継承できる ACE が無いので効かない。
 
+### 所要時間
+
+全件を 2 アカウント同時に回すと、8 コアで約 6 分 40 秒、2 コアで約 10 分半かかった（2027-01-02、13 件ずつ。2 コアの回は、ほかの確認も同時に動いていた）。
+2 コアでは CPU 使用率が 100% に張り付いた。8 コアでは中央値 45%、最大 73% で、4 コア分を超える時間が 3 割あった。
+時間の多くは、スクリプト 1 本ごとの PowerShell の起動が占める。ログインは 1 回 1 秒ほど。
+コア数は、仮想マシンを停止してから `Set-VMProcessor -VMName pushkey-win11 -Count 8` で変える。
+
 ## 検証記録
 
 | 日付 | アカウント | 期待値 | 結果 |
@@ -244,5 +251,6 @@ ACE が空のファイルも持ち主は ACL を付け直せるので、付け�
 | 2027-01-02 | `pushadmin` / `pushadmin2` / `pushuser` | admin / user | Issue #50・#52 の再現。v2.0.1 では、管理者が配置するともう 1 人の管理者が鍵でログインできず、2 人とも配置すると 2 人ともできなくなった。一般ユーザー側でも、別のアカウントの書き込み ACE や所有権があると、配置は成功と表示されるのにログインできなかった（読み取りだけの ACE は問題なし）。修正後のコードでは、`SSH_TEST_USER2=pushadmin2` を付けて両アカウントとも 12 件すべて PASS（一般ユーザー側の所有者の確認だけはスキップ） |
 | 2027-01-02 | `pushadmin` / `pushuser` | admin / user | Issue #51 の再現と修正の確認。v2.0.1 では、UTF-16 のファイルの鍵でログインできないのに「登録済み」で成功した。UTF-8 BOM 付きのファイルは、1 行目の鍵でも追記した鍵でもログインできた。修正後のコードでは両アカウントとも 13 件すべて PASS。一般ユーザー側で所有者が別のアカウントの場合は、手動で確認した |
 | 2027-01-02 | `pushuser` | user | 統合テストではなく、Issue #53 の確認用コマンドの手動確認。Windows 用の exe で配置し、表示されたコマンドを cmd（OpenSSH 9.5 と 10.4）・Windows PowerShell 5.1・PowerShell 7・Git Bash でそのまま実行した。空白を含むパスでも、すべて `Server accepts key:` に配置した鍵の指紋が出た。鍵ファイルを消すと、この行は出なかった。macOS では確かめていない |
+| 2027-01-02 | `pushadmin` / `pushadmin2` / `pushuser` | admin / user | Issue #50〜#53 とコードレビューの指摘の修正をすべて入れたコードで、両アカウントとも 13 件すべて PASS（一般ユーザー側の所有者と、削除されたアカウントの確認はスキップ）。日本語名のアカウントを一時的に作って `pushuser` の鍵ファイルに権限を付け、名前が化けずに表示されることと、そのアカウントを消した後に、表示されたコマンドで直って鍵でログインできることを手動で確認した |
 
 環境: Windows 11 Pro（English）、OpenSSH_for_Windows_9.5、既定の `sshd_config`（管理者用ブロックは有効）。
