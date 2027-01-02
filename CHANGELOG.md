@@ -49,6 +49,14 @@ ssh-pushkey now logs in with your own `ssh` command. Scoop moves to v2 on the ne
 - Servers that only accept public keys are now supported: log in with a key you already have, and add a new one. Everything `ssh` supports applies, including ssh-agent, FIDO2 keys, `ProxyJump`, `Match` and multi-factor prompts.
 - `-o <option>` passes an option to `ssh`, for example `-o IdentityFile=~/.ssh/old`. It can be repeated.
 
+## [1.9.6] - 2027-01-02
+
+This is a maintenance release of v1 for environments without the `ssh` command. Everyone else should use v2, which has the same fix since 2.1.0.
+
+### Fixed
+
+- Deploying a key to the shared `administrators_authorized_keys` no longer locks other administrators out of key login. The tool gave the deploying administrator personal full control of the file, and sshd ignores the file for everyone else when a single account other than the one logging in can write to it. Once two administrators had deployed a key, neither could log in with one. Only `SYSTEM` and `Administrators` now get access, as Microsoft documents, and the ACL of `C:\ProgramData\ssh` is no longer changed. **To repair a server,** deploy again with this version. If other accounts still have an entry or own the file, it changes nothing, lists them with the commands that fix it, and exits with an error, also with `--dry-run`. Once those are gone, deploy once more: that run removes your own entry. Earlier versions also left the same entries on `C:\ProgramData\ssh`; the README explains how to remove them.
+
 ## [1.9.5] - 2027-01-02
 
 ### Security
@@ -326,6 +334,7 @@ ssh-pushkey now logs in with your own `ssh` command. Scoop moves to v2 on the ne
 [2.1.0]: https://gitlab.com/kwrkb/ssh-pushkey/-/compare/v2.0.1...v2.1.0
 [2.0.1]: https://gitlab.com/kwrkb/ssh-pushkey/-/compare/v2.0.0...v2.0.1
 [2.0.0]: https://gitlab.com/kwrkb/ssh-pushkey/-/compare/v1.9.5...v2.0.0
+[1.9.6]: https://gitlab.com/kwrkb/ssh-pushkey/-/compare/v1.9.5...v1.9.6
 [1.9.5]: https://gitlab.com/kwrkb/ssh-pushkey/-/compare/v1.9.4...v1.9.5
 [1.9.4]: https://gitlab.com/kwrkb/ssh-pushkey/-/compare/v1.9.3...v1.9.4
 [1.9.3]: https://gitlab.com/kwrkb/ssh-pushkey/-/compare/v1.9.2...v1.9.3

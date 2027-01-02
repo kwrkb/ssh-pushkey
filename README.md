@@ -31,7 +31,7 @@ go install github.com/kwrkb/ssh-pushkey/v2@latest
 
 ### Requirements
 
-ssh-pushkey v2 runs the OpenSSH client (`ssh`), so it must be on your `PATH`. Linux and macOS have it, and Windows 10/11 offers it under **Settings > System > Optional features > OpenSSH Client**. If you cannot install it, use [v1.9.5](https://github.com/kwrkb/ssh-pushkey/releases/tag/v1.9.5), which has its own SSH client but supports password authentication only. v1 gets fixes for security and serious bugs only, until January 2028 at the latest.
+ssh-pushkey v2 runs the OpenSSH client (`ssh`), so it must be on your `PATH`. Linux and macOS have it, and Windows 10/11 offers it under **Settings > System > Optional features > OpenSSH Client**. If you cannot install it, use [v1.9.6](https://github.com/kwrkb/ssh-pushkey/releases/tag/v1.9.6), which has its own SSH client but supports password authentication only. v1 gets fixes for security and serious bugs only, until January 2028 at the latest.
 
 ## Usage
 

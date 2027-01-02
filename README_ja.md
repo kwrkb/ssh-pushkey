@@ -31,7 +31,7 @@ go install github.com/kwrkb/ssh-pushkey/v2@latest
 
 ### 必要なもの
 
-ssh-pushkey v2 は OpenSSH クライアント（`ssh`）を呼び出すので、`PATH` に `ssh` が必要。Linux と macOS には標準で入っている。Windows 10/11 では **設定 > システム > オプション機能 > OpenSSH クライアント** から追加できる。入れられない環境では [v1.9.5](https://github.com/kwrkb/ssh-pushkey/releases/tag/v1.9.5) を使う（SSH 接続を内蔵しているが、パスワード認証だけに対応）。v1 は重大な不具合とセキュリティの修正だけを、長くて 2028 年 1 月まで続ける。
+ssh-pushkey v2 は OpenSSH クライアント（`ssh`）を呼び出すので、`PATH` に `ssh` が必要。Linux と macOS には標準で入っている。Windows 10/11 では **設定 > システム > オプション機能 > OpenSSH クライアント** から追加できる。入れられない環境では [v1.9.6](https://github.com/kwrkb/ssh-pushkey/releases/tag/v1.9.6) を使う（SSH 接続を内蔵しているが、パスワード認証だけに対応）。v1 は重大な不具合とセキュリティの修正だけを、長くて 2028 年 1 月まで続ける。
 
 ## 使い方
 
