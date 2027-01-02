@@ -519,8 +519,10 @@ func TestVerifyHint(t *testing.T) {
 					t.Errorf("hint should contain %q, got:\n%s", want, got)
 				}
 			}
+			// 一時フォルダーのパスは環境で変わる（macOS の /var/folders など）ので、調べる対象から外す。
+			rest := strings.ReplaceAll(got, filepath.ToSlash(dir), "")
 			for _, banned := range tt.banned {
-				if strings.Contains(got, banned) {
+				if strings.Contains(rest, banned) {
 					t.Errorf("hint must not contain %q, got:\n%s", banned, got)
 				}
 			}
