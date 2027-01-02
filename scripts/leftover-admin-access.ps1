@@ -65,7 +65,9 @@ try {
         # the entry of a deleted account.
         $acl = Get-Acl -LiteralPath $path
         $acl.RemoveAccessRuleSpecific($rule)
-        Set-Acl -LiteralPath $path -AclObject $acl
+        # Already confirmed above. With -Confirm, Set-Acl would ask again, and answering N there
+        # would leave the entry although it is reported as removed.
+        Set-Acl -LiteralPath $path -AclObject $acl -Confirm:$false
         Write-Output "removed    $path : $name"
       } else {
         $left++

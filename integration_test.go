@@ -921,11 +921,12 @@ func TestIntegration_LeftoverAccessScript(t *testing.T) {
 
 	// 以前の版が付けた「継承なしのフルコントロール」を、本人と削除されたアカウントに付ける。
 	// Guests への読み取りなど、ほかの権限は残ること。
+	// 消すときの確認は 1 件に 1 回なので、4 件に Y を 4 回だけ答える。
 	out, err := conn.runPowerShell("$d = Join-Path $env:TEMP 'pushkey-test-leftover-" + newFixtureID(t) + "'\n" +
 		"$s = \"$d.ps1\"; $k = Join-Path $d 'administrators_authorized_keys'\n" +
 		"$sid = ([System.Security.Principal.WindowsIdentity]::GetCurrent()).User.Value\n" +
 		"function Get-State { (Get-Acl $d).Sddl + ' ' + (Get-Acl $k).Sddl }\n" +
-		"function Invoke-Script { & powershell -NoProfile -ExecutionPolicy Bypass -Command \"& '$s' -SshDir '$d' $args; exit `$LASTEXITCODE\" | Out-Null; $LASTEXITCODE }\n" +
+		"function Invoke-Script { $input | & powershell -NoProfile -ExecutionPolicy Bypass -Command \"& '$s' -SshDir '$d' $args; exit `$LASTEXITCODE\" | Out-Null; $LASTEXITCODE }\n" +
 		"try {\n" +
 		"  New-Item -ItemType Directory $d | Out-Null; Set-Content $k 'x'\n" +
 		"  [IO.File]::WriteAllBytes($s, [Convert]::FromBase64String('" + base64.StdEncoding.EncodeToString(script) + "'))\n" +
@@ -939,7 +940,7 @@ func TestIntegration_LeftoverAccessScript(t *testing.T) {
 		"  }\n" +
 		"  $left = Get-State; Write-Output \"SEEDED:$($left -ne $clean)\"\n" +
 		"  Write-Output \"REPORT_EXIT:$(Invoke-Script)\"; Write-Output \"REPORT_UNCHANGED:$((Get-State) -eq $left)\"\n" +
-		"  Write-Output \"REMOVE_EXIT:$(Invoke-Script '-Remove' '-Confirm:0')\"; Write-Output \"REMOVED:$((Get-State) -eq $clean)\"\n" +
+		"  Write-Output \"REMOVE_EXIT:$('Y', 'Y', 'Y', 'Y' | Invoke-Script '-Remove' '-Confirm')\"; Write-Output \"REMOVED:$((Get-State) -eq $clean)\"\n" +
 		"} finally { Remove-Item -Recurse -Force $d, $s -ErrorAction SilentlyContinue }\n")
 	if err != nil {
 		t.Fatalf("failed to run the script: %v\noutput:\n%s", err, out)
