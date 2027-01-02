@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"errors"
 	"flag"
 	"fmt"
@@ -257,7 +258,11 @@ func parseSshAddOutput(output string) string {
 	return ""
 }
 
+// looksLikeKeyType は証明書（ssh-ed25519-cert-v01@openssh.com など）を含めない。ssh-add -L は、鍵と証明書を並べて出す。
 func looksLikeKeyType(s string) bool {
+	if strings.Contains(s, "-cert-v") {
+		return false
+	}
 	return strings.HasPrefix(s, "ssh-") ||
 		strings.HasPrefix(s, "ecdsa-") ||
 		strings.HasPrefix(s, "sk-ssh-") ||
@@ -287,8 +292,13 @@ func validatePubKeyLine(line string) (string, error) {
 	if trimmed == "" {
 		return "", fmt.Errorf("public key line is empty")
 	}
-	if _, _, _, _, err := ssh.ParseAuthorizedKey([]byte(trimmed)); err != nil {
+	pk, _, _, _, err := ssh.ParseAuthorizedKey([]byte(trimmed))
+	if err != nil {
 		return "", fmt.Errorf("invalid public key format: %w", err)
+	}
+	// authorized_keys に証明書を書いても、sshd は鍵でも証明書でもログインさせない。
+	if _, ok := pk.(*ssh.Certificate); ok {
+		return "", fmt.Errorf("this is an SSH certificate, which does not work in authorized_keys; use the public key it was issued for")
 	}
 	return trimmed, nil
 }
@@ -303,7 +313,8 @@ func pubKeyBlob(line string) (string, error) {
 	return strings.TrimSpace(string(ssh.MarshalAuthorizedKey(pk))), nil
 }
 
-// findNewestPubKey returns the path to the newest ~/.ssh/id_*.pub file by mtime.
+// findNewestPubKey returns the path to the newest ~/.ssh/id_*.pub file by mtime,
+// ignoring certificates (id_*-cert.pub).
 func findNewestPubKey() (string, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -324,6 +335,9 @@ func findNewestPubKeyIn(sshDir string) (string, error) {
 	var newest string
 	var newestTime int64
 	for _, m := range matches {
+		if strings.HasSuffix(m, "-cert.pub") {
+			continue
+		}
 		info, err := os.Stat(m)
 		if err != nil {
 			continue
@@ -343,6 +357,15 @@ func readPubKey(path string) (string, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return "", fmt.Errorf("cannot read public key file: %w", err)
+	}
+
+	// Windows PowerShell 5.1 の > は UTF-16 で、一部のエディターは BOM 付きの UTF-8 で保存する。
+	if bytes.HasPrefix(data, []byte("\xff\xfe")) || bytes.HasPrefix(data, []byte("\xfe\xff")) {
+		return "", fmt.Errorf("public key file is encoded in UTF-16; save it as UTF-8: %s", path)
+	}
+	data = bytes.TrimPrefix(data, []byte("\xef\xbb\xbf"))
+	if bytes.Contains(data, []byte("PRIVATE KEY-----")) {
+		return "", fmt.Errorf("%s is a private key; specify the public key, usually %s.pub", path, path)
 	}
 
 	var nonEmpty []string
