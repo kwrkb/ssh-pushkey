@@ -25,12 +25,10 @@ func TestBuildDeployScript_Admin(t *testing.T) {
 		{"AppendAllText", "[System.IO.File]::AppendAllText"},
 		{"icacls SYSTEM SID", "*S-1-5-18:(F)"},
 		{"icacls Administrators SID", "*S-1-5-32-544:(F)"},
-		{"icacls user SID", "*${userSid}:(F)"},
 		{"user SID lookup", "WindowsIdentity]::GetCurrent()).User.Value"},
 		{"duplicate check by blob", "-ceq $keyBlob"},
 		{"key blob assigned", "$keyBlob = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExample'"},
 		{"inheritance remove keyFile", "icacls $keyFile /inheritance:r"},
-		{"inheritance remove sshDir", "icacls $sshDir /inheritance:r"},
 		{"LASTEXITCODE check", "LASTEXITCODE"},
 	}
 
@@ -80,61 +78,78 @@ func TestBuildDeployScript_NormalUser(t *testing.T) {
 
 func TestBuildDeployScript_AclValidation(t *testing.T) {
 	pubKey := "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExample user@host"
+	blob := "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExample"
 
-	for _, isAdmin := range []bool{true, false} {
-		name := "normal"
-		if isAdmin {
-			name = "admin"
-		}
-		t.Run(name, func(t *testing.T) {
-			script := buildDeployScript(pubKey, "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExample", isAdmin, false)
-			if !strings.Contains(script, "ACL_SET_FAILED_DIR") || !strings.Contains(script, "ACL_SET_FAILED_FILE") {
-				t.Errorf("script should contain ACL_SET_FAILED_DIR and ACL_SET_FAILED_FILE markers\n\nscript:\n%s", script)
-			}
-		})
+	// 管理者側では、ディレクトリの ACL を変えない。
+	admin := buildDeployScript(pubKey, blob, true, false)
+	if strings.Contains(admin, "ACL_SET_FAILED_DIR") || !strings.Contains(admin, "ACL_SET_FAILED_FILE") {
+		t.Errorf("admin script should set only the key file ACL\n\nscript:\n%s", admin)
+	}
+	user := buildDeployScript(pubKey, blob, false, false)
+	if !strings.Contains(user, "ACL_SET_FAILED_DIR") || !strings.Contains(user, "ACL_SET_FAILED_FILE") {
+		t.Errorf("user script should contain ACL_SET_FAILED_DIR and ACL_SET_FAILED_FILE markers\n\nscript:\n%s", user)
 	}
 }
 
 // 一般ユーザー側の .ssh には継承できる ACE を付け、既存ファイルの ACE が継承を外した時点で
-// 空にならないようにする。管理者側の C:\ProgramData\ssh には付けない（管理者個人の ACE が
-// sshd_config など継承している中のファイルに広がるため）。鍵ファイルはファイルなので継承指定を付けない。
-func TestBuildDeployScript_DirAceInheritance(t *testing.T) {
-	pubKey := "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExample user@host"
-	blob := "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExample"
-
-	scriptLine := func(script, prefix string) string {
-		for _, line := range strings.Split(script, "\n") {
-			if strings.HasPrefix(line, prefix) {
-				return line
-			}
+// 空にならないようにする。管理者側は、共有の鍵ファイルに SYSTEM と Administrators だけを許可し、
+// C:\ProgramData\ssh の ACL は変えない。個人の ACE を付けると、他の管理者が鍵でログインできなくなる。
+func TestBuildDeployScript_ACLPerTarget(t *testing.T) {
+	admin := buildDeployScript("ssh-ed25519 AAAA user@host", "ssh-ed25519 AAAA", true, false)
+	for _, want := range []string{
+		`& icacls $keyFile /inheritance:r /grant '*S-1-5-18:(F)' /grant '*S-1-5-32-544:(F)' 2>&1`,
+		`& icacls $keyFile /remove:g "*${userSid}" 2>&1`,
+		`& icacls $keyFile /setowner '*S-1-5-32-544' 2>&1`,
+	} {
+		if !strings.Contains(admin, want) {
+			t.Errorf("admin script should contain %q\n\nscript:\n%s", want, admin)
 		}
-		t.Fatalf("no line starts with %q\n\nscript:\n%s", prefix, script)
-		return ""
+	}
+	for _, banned := range []string{"icacls $sshDir", "${userSid}:"} {
+		if strings.Contains(admin, banned) {
+			t.Errorf("admin script must not contain %q\n\nscript:\n%s", banned, admin)
+		}
 	}
 
-	tests := []struct {
-		name        string
-		isAdmin     bool
-		wantInherit bool
-	}{
-		{"normal user dir inherits", false, true},
-		{"admin dir does not inherit", true, false},
+	user := buildDeployScript("ssh-ed25519 AAAA user@host", "ssh-ed25519 AAAA", false, false)
+	for _, want := range []string{
+		`& icacls $sshDir /inheritance:r /grant '*S-1-5-18:(OI)(CI)(F)' /grant '*S-1-5-32-544:(OI)(CI)(F)' /grant "*${userSid}:(OI)(CI)(F)" 2>&1`,
+		`& icacls $keyFile /inheritance:r /grant '*S-1-5-18:(F)' /grant '*S-1-5-32-544:(F)' /grant "*${userSid}:(F)" 2>&1`,
+	} {
+		if !strings.Contains(user, want) {
+			t.Errorf("user script should contain %q\n\nscript:\n%s", want, user)
+		}
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			script := buildDeployScript(pubKey, blob, tt.isAdmin, false)
-			dirLine := scriptLine(script, "$aclOut = & icacls $sshDir /inheritance:r")
-			fileLine := scriptLine(script, "$fileAclOut = & icacls $keyFile /inheritance:r")
+}
 
-			for _, ace := range []string{"'*S-1-5-18:(OI)(CI)(F)'", "'*S-1-5-32-544:(OI)(CI)(F)'", `"*${userSid}:(OI)(CI)(F)"`} {
-				if got := strings.Contains(dirLine, ace); got != tt.wantInherit {
-					t.Errorf("dir ACL contains %s = %v, want %v\nline: %s", ace, got, tt.wantInherit, dirLine)
-				}
-			}
-			if strings.Contains(fileLine, "(OI)") || strings.Contains(fileLine, "(CI)") {
-				t.Errorf("key file ACL must not carry inheritance flags\nline: %s", fileLine)
-			}
-		})
+// 管理者側の鍵ファイルの検査は、重複判定と dry-run の分岐より前にあること。登録済みの鍵でも dry-run でも知らせるため。
+func TestBuildDeployScript_ChecksAdminKeyFileFirst(t *testing.T) {
+	const rejected = `Write-Marker "KEYFILE_REJECTED:$keyFile"`
+	admin := buildDeployScript("ssh-ed25519 AAAA test", "ssh-ed25519 AAAA", true, true)
+	check := strings.Index(admin, rejected)
+	if check < 0 || check > strings.Index(admin, "$exists = $false") || check > strings.Index(admin, "if ($dryRun) {") {
+		t.Errorf("the key file check must come before the duplicate check and the dry-run block\n\nscript:\n%s", admin)
+	}
+	if user := buildDeployScript("ssh-ed25519 AAAA test", "ssh-ed25519 AAAA", false, true); strings.Contains(user, rejected) {
+		t.Errorf("the check is only for administrators_authorized_keys\n\nscript:\n%s", user)
+	}
+}
+
+func TestKeyFileRejectedError(t *testing.T) {
+	got := keyFileRejectedError("#< CLIXML\r\nKEYFILE_OWNER:S-1-5-21-9|\r\nKEYFILE_WRITER:S-1-5-21-2|PC\\bob\r\nKEYFILE_WRITER:S-1-5-21-8|\r\n" +
+		`KEYFILE_REJECTED:C:\ProgramData\ssh\administrators_authorized_keys` + "\r\n").Error()
+	for _, want := range []string{
+		"Nothing was changed",
+		"unknown account (S-1-5-21-9) owns the file",
+		`icacls "C:\ProgramData\ssh\administrators_authorized_keys" /setowner "*S-1-5-32-544"`,
+		`PC\bob (S-1-5-21-2) can change the file`,
+		`icacls "C:\ProgramData\ssh\administrators_authorized_keys" /remove:g "*S-1-5-21-2"`,
+		`$a.PurgeAccessRules([Security.Principal.SecurityIdentifier]'S-1-5-21-8')`, // 削除されたアカウントには icacls が効かない
+		"it removes your own entry",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("message should contain %q, got:\n%s", want, got)
+		}
 	}
 }
 

@@ -51,6 +51,8 @@ release:
   github:
     owner: kwrkb
     name: ssh-pushkey
+  # v1 系の修正版。GitHub の Latest は v2 のままにする
+  make_latest: false
 
 # Scoop — Windows クライアント向けの配布チャネル。
 # Windows OpenSSH には ssh-copy-id が存在しないため、代替が無いのはこの層だけ。
@@ -75,8 +77,8 @@ scoops:
     homepage: https://github.com/kwrkb/ssh-pushkey
     description: An ssh-copy-id alternative for Windows OpenSSH servers
     license: MIT
-    # プレリリースでは bucket を更新しない
-    skip_upload: auto
+    # v1 系の修正版では bucket を更新しない（Scoop は v2 を配る）
+    skip_upload: true
     repository:
       owner: kwrkb
       name: scoop-bucket

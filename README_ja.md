@@ -97,7 +97,7 @@ ssh-pushkey myserver
 2. Administrators グループかどうかを判定
 3. `sshd_config` で `administrators_authorized_keys` が有効か確認
 4. 適切なファイルに公開鍵を BOM なし UTF-8 で書き込み
-5. `.ssh` ディレクトリと鍵ファイルの両方に `icacls` で Well-known SID ベースの ACL を設定（`SYSTEM`、`Administrators`、現在のユーザー）
+5. `icacls` で Well-known SID ベースの ACL を設定。自分の `.ssh` ディレクトリと鍵ファイルには `SYSTEM`・`Administrators`・現在のユーザー、`administrators_authorized_keys` には `SYSTEM` と `Administrators` だけを許可する
 
 | ユーザー種別 | 配置先 |
 |-------------|--------|
@@ -125,6 +125,8 @@ go build -ldflags "-X main.version=$(git describe --tags --abbrev=0)" -o ssh-pus
 ### ACL 設定
 
 ACL エントリはローカライズされたグループ名ではなく Well-known SID（`S-1-5-18`: SYSTEM、`S-1-5-32-544`: Administrators）を使用する。非英語版 Windows やドメイン環境でも正しく動作する。
+
+**1 台のサーバーに管理者が複数いる場合:** 1.9.5 までの版は、共有の `administrators_authorized_keys` に、配置した管理者個人の書き込み権限を付けていた。これがあると、**他の**管理者は鍵でログインできない。この版でもう一度配置する。他の管理者の権限が残っていれば、何も変更せずに、該当する人と取り除くコマンドが表示される。それを取り除いてから**もう一度配置する**と、自分の権限が取り除かれる。同じ権限は `C:\ProgramData\ssh` にも残っている。ログインの妨げにはならないが、そのアカウントは、管理者から外れた後も、`sshd_config` とホスト鍵のあるこのディレクトリを変更できる。ツールはこのディレクトリに触れないので、手動で消す。管理者として `icacls "C:\ProgramData\ssh" /remove:g "<ドメイン名か PC 名>\<ユーザー名>"` を実行する。削除されたアカウントの権限は `icacls` では消せないので、フォルダーのプロパティの「セキュリティ」タブで消す。
 
 ## テスト
 
