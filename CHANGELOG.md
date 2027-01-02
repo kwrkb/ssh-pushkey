@@ -5,7 +5,9 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [2.1.0] - 2027-01-02
+
+If several administrators use one server, upgrade and deploy again: see the first item under Fixed.
 
 ### Added
 
@@ -321,6 +323,7 @@ ssh-pushkey now logs in with your own `ssh` command. Scoop moves to v2 on the ne
 - PowerShell remote execution via `-EncodedCommand` (UTF-16LE Base64)
 
 [Unreleased]: https://gitlab.com/kwrkb/ssh-pushkey/-/compare/v2.0.1...HEAD
+[2.1.0]: https://gitlab.com/kwrkb/ssh-pushkey/-/compare/v2.0.1...v2.1.0
 [2.0.1]: https://gitlab.com/kwrkb/ssh-pushkey/-/compare/v2.0.0...v2.0.1
 [2.0.0]: https://gitlab.com/kwrkb/ssh-pushkey/-/compare/v1.9.5...v2.0.0
 [1.9.5]: https://gitlab.com/kwrkb/ssh-pushkey/-/compare/v1.9.4...v1.9.5
