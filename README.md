@@ -117,6 +117,66 @@ ssh-pushkey -i ~/.ssh/new.pub -o IdentityFile=~/.ssh/old -o IdentitiesOnly=yes u
 | Admin (`administrators_authorized_keys` enabled) | `C:\ProgramData\ssh\administrators_authorized_keys` |
 | Admin (disabled) / Regular user | `~\.ssh\authorized_keys` |
 
+## If you used an earlier version
+
+Some bugs in earlier versions left effects on the server that upgrading alone does not repair. **Upgrade, then deploy the same key again**: that repairs most of them. For the rest, follow the last column.
+
+```bash
+scoop update; scoop update ssh-pushkey                   # installed with Scoop
+go install github.com/kwrkb/ssh-pushkey/v2@latest        # installed with go install
+```
+
+| Affected versions | What happened | What to do |
+|---|---|---|
+| Up to 2.0.1 (v1: up to 1.9.5) | Deploying an administrator's key gave that administrator personal full control of `administrators_authorized_keys` and `C:\ProgramData\ssh`. **Other administrators could no longer log in with a key**, and the access stays after the account leaves the Administrators group | Find and remove it with the [steps below](#check-for-leftover-access-of-administrators) |
+| Up to 2.0.1 (v1: all) | When the key file was encoded in UTF-16, or another account could change it, the tool reported success although the key did not work | Deploy again. If the tool shows how to fix the file, follow that |
+| Up to 2.0.0 (v1: all) | An SSH certificate was deployed as if it were a public key, and reported as a success. Such a line does not let you log in | Deploy the public key. You can delete lines whose key type ends in `-cert-v01@openssh.com` |
+| Up to 1.9.4 | A crafted comment in a public key could run commands on the server (**security**) | Upgrade. If you deployed a key that someone else gave you, check that its comment had no quotes or commands |
+| Up to 1.9.2 | Files that were already in a standard user's `.ssh`, such as `known_hosts`, `config` or private keys, became unreadable even for their owner | Deploy again. The contents are not lost |
+| Up to 1.9.1 | The tool reported a key as already there, and did not add it, when its text appeared elsewhere, for example in the comment of another line | Deploy again |
+| Up to 1.9.0 | After a failure while setting permissions, later runs reported success without repairing them | Deploy again |
+| Up to 1.7.1 | With `Match Address` in `sshd_config`, the key could go to the file that sshd does not read | Deploy again |
+| Up to 1.7.0 | Appending to a key file without a newline at the end joined the last key and the new one on one line, and neither worked | Open the key file and split that line in two |
+
+See [CHANGELOG.md](CHANGELOG.md) for the details of each version.
+
+### Check for leftover access of administrators
+
+This also applies to servers with a single administrator. Run the commands on the server as an administrator.
+
+1. Show the current permissions.
+
+   ```powershell
+   icacls "C:\ProgramData\ssh\administrators_authorized_keys"
+   icacls "C:\ProgramData\ssh"
+   ```
+
+   You are affected if a personal account has `(F)`, like `SERVER\alice` here:
+
+   ```
+   C:\ProgramData\ssh SERVER\alice:(F)
+                      BUILTIN\Administrators:(F)
+                      NT AUTHORITY\SYSTEM:(F)
+                      NT AUTHORITY\SYSTEM:(OI)(CI)(F)
+                      BUILTIN\Administrators:(OI)(CI)(F)
+                      NT AUTHORITY\Authenticated Users:(OI)(CI)(RX)
+   ```
+
+2. Remove only that account.
+
+   ```powershell
+   icacls "C:\ProgramData\ssh\administrators_authorized_keys" /remove:g "SERVER\alice"
+   icacls "C:\ProgramData\ssh" /remove:g "SERVER\alice"
+   ```
+
+   **Do not remove `SYSTEM`, `Administrators` or `Authenticated Users`.** That would also remove the access sshd needs. Earlier versions also left the second pair of `SYSTEM` and `Administrators` lines, but those are harmless.
+
+3. Repeat step 1 and check that the account is gone.
+
+An entry shown as `S-1-5-21-…` belongs to a deleted account, and `icacls` cannot remove it. Use the Security tab in the properties of the file or folder.
+
+Deploying again with the latest version also repairs the key file. While other administrators still have access, the tool changes nothing and lists them with the commands that remove it. Once that is done, **deploy once more** to remove your own access. The tool never touches `C:\ProgramData\ssh`, so clean that up by hand.
+
 ## Security
 
 ### Host key verification
@@ -133,7 +193,7 @@ ACL entries use well-known SIDs (`S-1-5-18` for SYSTEM, `S-1-5-32-544` for Admin
 
 sshd does not accept your key from a file that is owned by, or can be changed by, any account other than you, `SYSTEM`, `Administrators` and `TrustedInstaller`. If the key file is in that state, the tool changes nothing, lists the accounts with the commands that fix it, and exits with an error. It does the same for a key file encoded in UTF-16, which sshd cannot read.
 
-**Several administrators on one server:** versions up to 2.0.1 gave each administrator who deployed a key personal write access to the shared `administrators_authorized_keys`, which locks the *other* administrators out of key login. Deploy again with a newer version. If other administrators still have an entry, it changes nothing and lists them with the commands that remove them. Once those are gone, **deploy once more**: that run removes your own entry. Those versions also left the same entries on `C:\ProgramData\ssh`. They do not block logins, but the account keeps full control of that directory, which holds `sshd_config` and the host keys, even after it leaves the Administrators group. The tool leaves that directory alone, so remove the entries yourself: run `icacls "C:\ProgramData\ssh" /remove:g "<DOMAIN or PC name>\<user>"` as an administrator. `icacls` cannot remove the entry of a deleted account; use the Security tab in the folder's properties for that.
+Versions up to 2.0.1 left personal access for the deploying administrator on the administrators key file and its directory. See [If you used an earlier version](#if-you-used-an-earlier-version) for the fix.
 
 ## Build
 

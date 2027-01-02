@@ -115,6 +115,66 @@ ssh-pushkey -i ~/.ssh/new.pub -o IdentityFile=~/.ssh/old -o IdentitiesOnly=yes u
 | Admin（`administrators_authorized_keys` 有効） | `C:\ProgramData\ssh\administrators_authorized_keys` |
 | Admin（無効）/ 一般ユーザー | `~\.ssh\authorized_keys` |
 
+## 以前の版を使っていた場合
+
+過去の版の不具合には、更新しただけでは直らず、サーバー側に影響が残るものがある。**最新版に更新し、同じ鍵をもう一度配置する**と、多くはそれで直る。直らないものは、表の「対応」に従う。
+
+```bash
+scoop update; scoop update ssh-pushkey                   # Scoop で入れた場合
+go install github.com/kwrkb/ssh-pushkey/v2@latest        # go install で入れた場合
+```
+
+| 影響のある版 | 起きていたこと | 対応 |
+|---|---|---|
+| 2.0.1 まで（v1 系は 1.9.5 まで） | 管理者用の鍵を配置すると、その管理者個人のフルコントロールが `administrators_authorized_keys` と `C:\ProgramData\ssh` に付いた。**他の管理者は鍵でログインできなくなる。** 管理者から外した後も権限が残る | [下の手順](#管理者個人の権限が残っていないか調べる)で調べて消す |
+| 2.0.1 まで（v1 系はすべて） | 鍵ファイルが UTF-16 だったり、別のアカウントが変更できたりすると、ログインできないのに成功と表示した | 配置し直す。直し方が表示されたら、それに従う |
+| 2.0.0 まで（v1 系はすべて） | SSH 証明書を公開鍵として配置し、成功と表示した。その行ではログインできない | 公開鍵を配置し直す。鍵の種類が `-cert-v01@openssh.com` で終わる行は消してよい |
+| 1.9.4 まで | 公開鍵のコメントに細工があると、サーバー上でコマンドが動いた（**セキュリティ**） | 更新する。他人から受け取った鍵を配置したことがあれば、コメントに引用符やコマンドが無かったかを確かめる |
+| 1.9.2 まで | 一般ユーザーの `.ssh` にもとからあった `known_hosts`・`config`・秘密鍵などが、持ち主にも読めなくなった | 配置し直す。内容は失われていない |
+| 1.9.1 まで | 別の行のコメントなどに同じ鍵の文字列があると、登録済みと誤って判断し、鍵を追加しなかった | 配置し直す |
+| 1.9.0 まで | 権限の設定に途中で失敗すると、配置し直しても直らないまま成功と表示した | 配置し直す |
+| 1.7.1 まで | `sshd_config` で `Match Address` を使っていると、sshd が読まない方のファイルに配置することがあった | 配置し直す |
+| 1.7.0 まで | 末尾に改行の無い鍵ファイルに追記すると、最後の鍵と新しい鍵が 1 行につながり、どちらも使えなくなった | 鍵ファイルを開き、つながった行を 2 行に分ける |
+
+各版の詳細は [CHANGELOG.md](CHANGELOG.md) にある。
+
+### 管理者個人の権限が残っていないか調べる
+
+管理者が 1 人だけのサーバーでも残っている。サーバー上で、管理者として実行する。
+
+1. 今の権限を表示する。
+
+   ```powershell
+   icacls "C:\ProgramData\ssh\administrators_authorized_keys"
+   icacls "C:\ProgramData\ssh"
+   ```
+
+   次の `SERVER\alice` のように、個人のアカウントに `(F)` が付いていれば該当する。
+
+   ```
+   C:\ProgramData\ssh SERVER\alice:(F)
+                      BUILTIN\Administrators:(F)
+                      NT AUTHORITY\SYSTEM:(F)
+                      NT AUTHORITY\SYSTEM:(OI)(CI)(F)
+                      BUILTIN\Administrators:(OI)(CI)(F)
+                      NT AUTHORITY\Authenticated Users:(OI)(CI)(RX)
+   ```
+
+2. その個人の権限だけを消す。
+
+   ```powershell
+   icacls "C:\ProgramData\ssh\administrators_authorized_keys" /remove:g "SERVER\alice"
+   icacls "C:\ProgramData\ssh" /remove:g "SERVER\alice"
+   ```
+
+   **`SYSTEM`・`Administrators`・`Authenticated Users` は消さない。** sshd が動くために必要な権限まで消える。`SYSTEM` と `Administrators` が 2 行ずつあるのも以前の版の跡だが、害は無いので、そのままでよい。
+
+3. 手順 1 をもう一度実行し、個人のアカウントが消えたことを確かめる。
+
+`S-1-5-21-…` と表示されるのは削除されたアカウントで、`icacls` では消せない。ファイルやフォルダーのプロパティの「セキュリティ」タブで消す。
+
+鍵ファイルの方は、最新版で配置し直しても直る。他の管理者の権限が残っている間は、何も変更せずに、該当する人と消すためのコマンドを表示する。それを消してから**もう一度配置する**と、自分の権限も取り除かれる。`C:\ProgramData\ssh` の方は、ツールが触れないので、手動で消すしかない。
+
 ## ビルド
 
 ```bash
@@ -137,7 +197,7 @@ ACL エントリはローカライズされたグループ名ではなく Well-k
 
 自分・`SYSTEM`・`Administrators`・`TrustedInstaller` 以外のアカウントが所有しているか、変更できるファイルの鍵は、sshd が受け付けない。鍵ファイルがその状態なら、何も変更せずに、該当するアカウントと直すためのコマンドを表示し、エラーで終了する。sshd が読めない UTF-16 の鍵ファイルでも、同じように変換方法を表示して終了する。
 
-**1 台のサーバーに管理者が複数いる場合:** 2.0.1 までの版は、共有の `administrators_authorized_keys` に、配置した管理者個人の書き込み権限を付けていた。これがあると、**他の**管理者は鍵でログインできない。新しい版でもう一度配置する。他の管理者の権限が残っていれば、何も変更せずに、該当する人と取り除くコマンドが表示される。それを取り除いてから**もう一度配置する**と、自分の権限が取り除かれる。同じ権限は `C:\ProgramData\ssh` にも残っている。ログインの妨げにはならないが、そのアカウントは、管理者から外れた後も、`sshd_config` とホスト鍵のあるこのディレクトリを変更できる。ツールはこのディレクトリに触れないので、手動で消す。管理者として `icacls "C:\ProgramData\ssh" /remove:g "<ドメイン名か PC 名>\<ユーザー名>"` を実行する。削除されたアカウントの権限は `icacls` では消せないので、フォルダーのプロパティの「セキュリティ」タブで消す。
+2.0.1 までの版は、管理者用の鍵ファイルなどに、配置した管理者個人の権限を残していた。直し方は「[以前の版を使っていた場合](#以前の版を使っていた場合)」を参照。
 
 ## テスト
 
