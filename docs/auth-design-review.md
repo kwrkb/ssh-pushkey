@@ -399,6 +399,24 @@ Windows の実機（`OpenSSH_for_Windows_10.4`）にも、鍵でログインし�
 | 同じ鍵での再実行 | 登録済みと判定し、行は増えない |
 | `.ssh` と鍵ファイルの ACL | 配置の前後で同じ |
 
+### Windows のクライアント（2027-01-02）
+
+Scoop で入れた v2.0.1 を、Windows 11 の各シェルから手で実行した。接続先は同じ PC の sshd（`OpenSSH_for_Windows_10.4`）で、
+パスワードでログインし、dry-run だけを行った。
+
+| シェル | 結果 |
+|---|---|
+| PowerShell 7.6 | 成功。1 回目のパスワードを間違えても、入れ直してログインできる |
+| Windows PowerShell 5.1 | 同上。`-i ~/…` をツール側でホームディレクトリに置き換える |
+| Git Bash（Git 2.56.1、MinTTY） | 成功。パスワードの入力もそのまま受け付ける |
+| `cmd.exe` | `-i ~/…` の置き換えだけを確認（ログインはしていない） |
+
+PowerShell では `OpenSSH_for_Windows_10.4` の `ssh.exe`、Git Bash では Git 付属の `ssh`（OpenSSH 10.6p2）が PATH の先頭にある。
+実際に使われた `ssh` は、実行中には記録していない。
+
+Scoop での更新（`scoop update ssh-pushkey`）も成功した。Windows のクライアントからの実際の配置は、
+`windows11-vm-test-env.md` の検証記録にある。
+
 ### 確かめていないこと
 
 - macOS のクライアントでのパスワード入力と、`administrators_authorized_keys` 側への配置
