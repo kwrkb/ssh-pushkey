@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.9.6] - 2027-01-02
+
+This is a maintenance release of v1 for environments without the `ssh` command. Everyone else should use v2, which has the same fix since 2.1.0.
+
+### Fixed
+
+- Deploying a key to the shared `administrators_authorized_keys` no longer locks other administrators out of key login. The tool gave the deploying administrator personal full control of the file, and sshd ignores the file for everyone else when a single account other than the one logging in can write to it. Once two administrators had deployed a key, neither could log in with one. Only `SYSTEM` and `Administrators` now get access, as Microsoft documents, and the ACL of `C:\ProgramData\ssh` is no longer changed. **To repair a server,** deploy again with this version. If other accounts still have an entry or own the file, it changes nothing, lists them with the commands that fix it, and exits with an error, also with `--dry-run`. Once those are gone, deploy once more: that run removes your own entry.
+
 ## [1.9.5] - 2027-01-02
 
 ### Security
@@ -281,6 +289,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - PowerShell remote execution via `-EncodedCommand` (UTF-16LE Base64)
 
 [Unreleased]: https://gitlab.com/kwrkb/ssh-pushkey/-/compare/v1.9.5...HEAD
+[1.9.6]: https://gitlab.com/kwrkb/ssh-pushkey/-/compare/v1.9.5...v1.9.6
 [1.9.5]: https://gitlab.com/kwrkb/ssh-pushkey/-/compare/v1.9.4...v1.9.5
 [1.9.4]: https://gitlab.com/kwrkb/ssh-pushkey/-/compare/v1.9.3...v1.9.4
 [1.9.3]: https://gitlab.com/kwrkb/ssh-pushkey/-/compare/v1.9.2...v1.9.3

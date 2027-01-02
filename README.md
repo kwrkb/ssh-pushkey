@@ -101,7 +101,7 @@ ssh-pushkey myserver
 2. Detects whether the user is in the Administrators group
 3. Checks if `administrators_authorized_keys` is enabled in `sshd_config`
 4. Writes the public key in BOM-less UTF-8 to the appropriate file
-5. Sets ACL on both the `.ssh` directory and key file via `icacls` using well-known SIDs (`SYSTEM`, `Administrators`, current user)
+5. Sets ACL via `icacls` using well-known SIDs: `SYSTEM`, `Administrators` and the current user on your `.ssh` directory and key file, or only `SYSTEM` and `Administrators` on `administrators_authorized_keys`
 
 | User type | Key destination |
 |-----------|-----------------|
@@ -123,6 +123,8 @@ Use `--insecure` to skip host key verification. **This is not recommended** as i
 ### ACL handling
 
 ACL entries use well-known SIDs (`S-1-5-18` for SYSTEM, `S-1-5-32-544` for Administrators) instead of localized group names, ensuring correct behavior on non-English Windows installations and domain environments.
+
+**Several administrators on one server:** versions up to 1.9.5 gave each administrator who deployed a key personal write access to the shared `administrators_authorized_keys`, which locks the *other* administrators out of key login. Deploy again with this version. If other administrators still have an entry, it changes nothing and lists them with the commands that remove them. Once those are gone, **deploy once more**: that run removes your own entry.
 
 ## Build
 
