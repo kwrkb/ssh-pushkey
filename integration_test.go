@@ -372,6 +372,18 @@ func testKeyAuthAfterDeploy(t *testing.T, priv any) {
 	if got, want := markerValue(out, "KEYAUTH_USER:"), sessionUserName(env.user); !strings.EqualFold(got, want) {
 		t.Errorf("key-authenticated session runs as %q, want %q\noutput:\n%s", got, want, out)
 	}
+
+	// administrators_authorized_keys の鍵は、管理者全員に効く。配置した管理者の ACE が付くと、本人は
+	// ログインできても、他の管理者は拒否される（Issue #50）。
+	if user2 := os.Getenv("SSH_TEST_USER2"); isAdmin && user2 != "" {
+		env2 := env
+		env2.user = user2
+		if _, err := keyOnlyConn(t, env2, keyPath).runPowerShell("exit 0"); err != nil {
+			t.Errorf("another administrator (%s) cannot log in with the deployed key: %v", user2, err)
+		}
+	} else if isAdmin {
+		t.Log("SSH_TEST_USER2 is not set, so the login of another administrator was not checked")
+	}
 }
 
 func TestIntegration_DeployKey(t *testing.T) {
@@ -606,6 +618,9 @@ func TestIntegration_AppendToFileWithoutTrailingNewline(t *testing.T) {
 // 設定し直すことを検証する。前回の実行で追記後に icacls が失敗した状態を、継承の再有効化で
 // 再現する（継承 ACE が残り、保護フラグが外れた状態）。修正前は重複判定で即終了していたため、
 // 再実行しても ACL は崩れたままだった。
+//
+// 管理者側では、以前の版が残した状態（実行した管理者の ACE と所有権）も合わせて再現し、それが
+// 取り除かれることと、C:\ProgramData\ssh の ACL が変わらないことを確かめる（Issue #50）。
 func TestIntegration_ReapplyACLOnExistingKey(t *testing.T) {
 	env := loadTestEnv(t)
 
@@ -620,28 +635,28 @@ func TestIntegration_ReapplyACLOnExistingKey(t *testing.T) {
 
 	// $keyFile / $sshDir の決定は buildDeployScript と同じ式に合わせる（$sshDir は $keyFile の親）。
 	keyFileExpr := remoteKeyFileExpr(isAdmin)
-	pathExpr := keyFileExpr + "; $sshDir = Split-Path -Parent $keyFile"
+	pathExpr := keyFileExpr + "; $sshDir = Split-Path -Parent $keyFile" +
+		"; $sid = ([System.Security.Principal.WindowsIdentity]::GetCurrent()).User.Value"
 
 	// 鍵の配置から ACL の破壊・修復まで、すべて排他付きの退避の内側で行う。
 	restore := backupRemoteKeyFile(t, conn, keyFileExpr)
 	defer restore()
 
-	// 後始末: DeployKey が修復できなかった場合でも、ディレクトリと鍵ファイルの継承を外して
-	// 3 SID に戻す（崩れたまま残すと sshd が鍵ファイルを拒否し得る）。
-	// 付ける ACE は buildDeployScript と同じにする（一般ユーザー側のディレクトリだけ (OI)(CI)）。
-	// 継承しない (F) を足すと、配置処理が付けた (OI)(CI)(F) と重複して残る。
-	// 退避（ロック取得）より後に登録する。defer は LIFO なので、この ACL 修復はロックを持ったまま
-	// 鍵ファイルの内容の復元より先に走る。退避がロック中や中断の跡で t.Fatalf した場合は登録されず、
-	// 他の実行のファイルに触らない。
-	dirAce := "(OI)(CI)(F)"
+	// ACL を崩すコマンドと、DeployKey が修復できなかった場合の後始末。崩れたまま残すと、sshd が
+	// 鍵ファイルを拒否し得る。付ける ACE は buildDeployScript と同じにする。
+	// 後始末は退避（ロック取得）より後に登録する。defer は LIFO なので、ロックを持ったまま、鍵ファイルの
+	// 内容の復元より先に走る。退避がロック中や中断の跡で t.Fatalf した場合は登録されず、他の実行の
+	// ファイルに触らない。
+	corrupt := "; icacls $sshDir /inheritance:e | Out-Null; icacls $keyFile /inheritance:e | Out-Null"
+	repair := "; icacls $sshDir /inheritance:r /grant '*S-1-5-18:(OI)(CI)(F)' /grant '*S-1-5-32-544:(OI)(CI)(F)' /grant \"*${sid}:(OI)(CI)(F)\" | Out-Null" +
+		"; icacls $keyFile /inheritance:r /grant '*S-1-5-18:(F)' /grant '*S-1-5-32-544:(F)' /grant \"*${sid}:(F)\" | Out-Null"
 	if isAdmin {
-		dirAce = "(F)"
+		corrupt = "; icacls $keyFile /inheritance:e /grant \"*${sid}:(F)\" | Out-Null; icacls $keyFile /setowner \"*${sid}\" | Out-Null"
+		repair = "; icacls $keyFile /inheritance:r /grant '*S-1-5-18:(F)' /grant '*S-1-5-32-544:(F)' | Out-Null" +
+			"; icacls $keyFile /remove:g \"*${sid}\" | Out-Null; icacls $keyFile /setowner '*S-1-5-32-544' | Out-Null"
 	}
 	defer func() {
-		restore := pathExpr + "; $sid = ([System.Security.Principal.WindowsIdentity]::GetCurrent()).User.Value" +
-			fmt.Sprintf("; icacls $sshDir /inheritance:r /grant '*S-1-5-18:%[1]s' /grant '*S-1-5-32-544:%[1]s' /grant \"*${sid}:%[1]s\" | Out-Null", dirAce) +
-			"; icacls $keyFile /inheritance:r /grant '*S-1-5-18:(F)' /grant '*S-1-5-32-544:(F)' /grant \"*${sid}:(F)\" | Out-Null"
-		if _, rerr := conn.runPowerShell(restore); rerr != nil {
+		if _, rerr := conn.runPowerShell(pathExpr + repair); rerr != nil {
 			t.Errorf("failed to restore ACL (manual cleanup may be required): %v", rerr)
 		}
 	}()
@@ -651,13 +666,14 @@ func TestIntegration_ReapplyACLOnExistingKey(t *testing.T) {
 		t.Fatalf("key deployment failed: %v", err)
 	}
 
-	// ACL を崩す: ディレクトリと鍵ファイルの継承を再有効化する
-	if out, err := conn.runPowerShell(pathExpr +
-		"; icacls $sshDir /inheritance:e | Out-Null; icacls $keyFile /inheritance:e | Out-Null" +
-		"; if ((Get-Acl $keyFile).AreAccessRulesProtected) { Write-Output 'CORRUPT:False' } else { Write-Output 'CORRUPT:True' }"); err != nil {
+	before, err := conn.runPowerShell(pathExpr + corrupt +
+		"; if ((Get-Acl $keyFile).AreAccessRulesProtected) { Write-Output 'CORRUPT:False' } else { Write-Output 'CORRUPT:True' }" +
+		"; Write-Output ('DIR_SDDL:' + (Get-Acl $sshDir).Sddl)")
+	if err != nil {
 		t.Fatalf("failed to corrupt ACL: %v", err)
-	} else if !hasMarkerLine(out, "CORRUPT:True") {
-		t.Fatalf("precondition: key file ACL should be inheritable after corruption\noutput:\n%s", out)
+	}
+	if !hasMarkerLine(before, "CORRUPT:True") {
+		t.Fatalf("precondition: key file ACL should be inheritable after corruption\noutput:\n%s", before)
 	}
 
 	// 再実行で修復されること
@@ -666,29 +682,38 @@ func TestIntegration_ReapplyACLOnExistingKey(t *testing.T) {
 	}
 
 	// 検証は remote 側で完結させ、マーカーだけを返す。継承が外れ（保護フラグ）、継承 ACE が無く、
-	// SYSTEM / Administrators / 実行ユーザーの FullControl が揃っていること。
-	// 3 SID 以外の明示 ACE は数えない。icacls /grant は既存の明示 ACE を消さないため（設計上の範囲外）、
-	// 以前の退避・復元方式（Move-Item で退避ファイルに置き換えていた）で作り直したファイルには、
-	// 作成者トークン既定の LogonSessionId（S-1-5-5-0-*）の読み取り ACE が残っていることがある。
-	check := pathExpr + "; $sid = ([System.Security.Principal.WindowsIdentity]::GetCurrent()).User.Value" +
+	// 期待する主体の FullControl が揃っていること。期待しない主体の ACE は、読み取りだけなら
+	// 数えない（icacls /grant は既存の明示 ACE を消さず、sshd も拒否しないため）。
+	check := pathExpr +
 		"; $allowed = @('S-1-5-18', 'S-1-5-32-544', $sid)" +
 		"; foreach ($e in @(@('DIR', $sshDir), @('FILE', $keyFile))) {" +
 		"  $acl = Get-Acl $e[1]" +
 		"; $rules = @($acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]))" +
 		"; $inherited = @($rules | Where-Object { $_.IsInherited }).Count" +
 		"; $full = @($rules | Where-Object { $allowed -contains $_.IdentityReference.Value -and $_.AccessControlType -eq 'Allow' -and $_.FileSystemRights -eq 'FullControl' }).Count" +
+		"; $own = @($rules | Where-Object { $_.IdentityReference.Value -eq $sid }).Count" +
 		"; Write-Output \"$($e[0])_PROTECTED:$($acl.AreAccessRulesProtected)\"" +
 		"; Write-Output \"$($e[0])_INHERITED:$inherited\"" +
 		"; Write-Output \"$($e[0])_FULL:$full\"" +
-		" }"
+		"; Write-Output \"$($e[0])_OWN:$own\"" +
+		" }" +
+		"; Write-Output ('FILE_OWNER:' + (Get-Acl $keyFile).GetOwner([System.Security.Principal.SecurityIdentifier]).Value)" +
+		"; Write-Output ('DIR_SDDL:' + (Get-Acl $sshDir).Sddl)"
 	out, err := conn.runPowerShell(check)
 	if err != nil {
 		t.Fatalf("failed to inspect ACL: %v", err)
 	}
-	for _, want := range []string{
+	wants := []string{
 		"DIR_PROTECTED:True", "DIR_INHERITED:0", "DIR_FULL:3",
-		"FILE_PROTECTED:True", "FILE_INHERITED:0", "FILE_FULL:3",
-	} {
+		"FILE_PROTECTED:True", "FILE_INHERITED:0", "FILE_FULL:3", "FILE_OWN:1",
+	}
+	if isAdmin {
+		wants = []string{
+			"FILE_PROTECTED:True", "FILE_INHERITED:0", "FILE_FULL:2", "FILE_OWN:0", "FILE_OWNER:S-1-5-32-544",
+			"DIR_SDDL:" + markerValue(before, "DIR_SDDL:"),
+		}
+	}
+	for _, want := range wants {
 		if !hasMarkerLine(out, want) {
 			t.Errorf("ACL should be repaired on redeploy of an existing key (missing %q)\noutput:\n%s", want, out)
 		}

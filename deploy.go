@@ -212,16 +212,30 @@ if (Test-Path $keyFile) {
 	// 「継承できる ACE」で置き換わる。一般ユーザー側で継承しない ACE だけを付けると、.ssh に
 	// 元からあった known_hosts・config・秘密鍵などの ACE が空になり、持ち主も読めなくなる。
 	// そのため一般ユーザー側の .ssh には (OI)(CI) を付け、同じ 3 主体を中のファイルにも継承させる。
-	// 管理者側の C:\ProgramData\ssh は OpenSSH のインストール時に継承できる ACE を明示的に持って
-	// おり、ここで (OI)(CI) を付けると、管理者個人の ACE が sshd_config など継承している中のファイルにまで広がる。
-	// 管理者側は従来どおり継承しない ACE だけを付ける。
-	sb.WriteString("$ErrorActionPreference = 'Continue'\n")
-	sb.WriteString("$userSid = ([System.Security.Principal.WindowsIdentity]::GetCurrent()).User.Value\n")
-	sb.WriteString("$dirAce = if ($isAdmin) { '(F)' } else { '(OI)(CI)(F)' }\n")
-	sb.WriteString("$aclOut = & icacls $sshDir /inheritance:r /grant \"*S-1-5-18:$dirAce\" /grant \"*S-1-5-32-544:$dirAce\" /grant \"*${userSid}:$dirAce\" 2>&1\n")
-	sb.WriteString("if ($LASTEXITCODE -ne 0) { Write-Output \"ACL_SET_FAILED_DIR|$aclOut\"; exit 1 }\n")
-	sb.WriteString("$fileAclOut = & icacls $keyFile /inheritance:r /grant '*S-1-5-18:(F)' /grant '*S-1-5-32-544:(F)' /grant \"*${userSid}:(F)\" 2>&1\n")
-	sb.WriteString("if ($LASTEXITCODE -ne 0) { Write-Output \"ACL_SET_FAILED_FILE|$fileAclOut\"; exit 1 }\n")
+	//
+	// 管理者側の鍵ファイルは管理者全員で共有する。sshd は、ログインする本人以外の個人に書き込みを
+	// 許す ACE があるとファイルごと無視するので、実行した管理者の ACE を付けると他の管理者が鍵で
+	// ログインできなくなる（Issue #50）。SYSTEM と Administrators だけに許可し、以前の版が付けた
+	// 本人の ACE と、本人の所有権は取り除く。C:\ProgramData\ssh 自体の ACL は OpenSSH の
+	// インストール時に設定されるので、変更しない。
+	sb.WriteString(`$ErrorActionPreference = 'Continue'
+$userSid = ([System.Security.Principal.WindowsIdentity]::GetCurrent()).User.Value
+if ($isAdmin) {
+  $fileAclOut = & icacls $keyFile /inheritance:r /grant '*S-1-5-18:(F)' /grant '*S-1-5-32-544:(F)' 2>&1
+  if ($LASTEXITCODE -ne 0) { Write-Output "ACL_SET_FAILED_FILE|$fileAclOut"; exit 1 }
+  $fileAclOut = & icacls $keyFile /remove:g "*${userSid}" 2>&1
+  if ($LASTEXITCODE -ne 0) { Write-Output "ACL_SET_FAILED_FILE|$fileAclOut"; exit 1 }
+  if ((Get-Acl -LiteralPath $keyFile).GetOwner([System.Security.Principal.SecurityIdentifier]).Value -eq $userSid) {
+    $fileAclOut = & icacls $keyFile /setowner '*S-1-5-32-544' 2>&1
+    if ($LASTEXITCODE -ne 0) { Write-Output "ACL_SET_FAILED_FILE|$fileAclOut"; exit 1 }
+  }
+} else {
+  $aclOut = & icacls $sshDir /inheritance:r /grant '*S-1-5-18:(OI)(CI)(F)' /grant '*S-1-5-32-544:(OI)(CI)(F)' /grant "*${userSid}:(OI)(CI)(F)" 2>&1
+  if ($LASTEXITCODE -ne 0) { Write-Output "ACL_SET_FAILED_DIR|$aclOut"; exit 1 }
+  $fileAclOut = & icacls $keyFile /inheritance:r /grant '*S-1-5-18:(F)' /grant '*S-1-5-32-544:(F)' /grant "*${userSid}:(F)" 2>&1
+  if ($LASTEXITCODE -ne 0) { Write-Output "ACL_SET_FAILED_FILE|$fileAclOut"; exit 1 }
+}
+`)
 
 	// dry-run と同様、実際の配置先パスをマーカーに付けて返す
 	// （非 Admin 時の $env:USERPROFILE 展開結果は Go 側では分からないため）。

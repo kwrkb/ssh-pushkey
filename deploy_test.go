@@ -57,17 +57,35 @@ func TestBuildDeployScript_AclValidation(t *testing.T) {
 }
 
 // 一般ユーザー側の .ssh には継承できる ACE を付け、既存ファイルの ACE が継承を外した時点で
-// 空にならないようにする。管理者側の C:\ProgramData\ssh には付けない（管理者個人の ACE が
-// sshd_config など継承している中のファイルに広がるため）。鍵ファイルはファイルなので継承指定を付けない。
-func TestBuildDeployScript_DirAceInheritance(t *testing.T) {
+// 空にならないようにする。管理者側は、共有の鍵ファイルに SYSTEM と Administrators だけを許可し、
+// C:\ProgramData\ssh の ACL は変えない。個人の ACE を付けると、他の管理者が鍵でログインできなくなる。
+func TestBuildDeployScript_ACLPerTarget(t *testing.T) {
 	script := buildDeployScript("ssh-ed25519 AAAA user@host", "ssh-ed25519 AAAA", false)
+	acl := script[strings.Index(script, "$ErrorActionPreference = 'Continue'"):]
+	admin, user, ok := strings.Cut(acl, "\n} else {\n")
+	if !ok {
+		t.Fatalf("ACL section must branch on the target\n\nscript:\n%s", script)
+	}
 	for _, want := range []string{
-		"$dirAce = if ($isAdmin) { '(F)' } else { '(OI)(CI)(F)' }\n",
-		`$aclOut = & icacls $sshDir /inheritance:r /grant "*S-1-5-18:$dirAce" /grant "*S-1-5-32-544:$dirAce" /grant "*${userSid}:$dirAce" 2>&1`,
-		`$fileAclOut = & icacls $keyFile /inheritance:r /grant '*S-1-5-18:(F)' /grant '*S-1-5-32-544:(F)' /grant "*${userSid}:(F)" 2>&1`,
+		`& icacls $keyFile /inheritance:r /grant '*S-1-5-18:(F)' /grant '*S-1-5-32-544:(F)' 2>&1`,
+		`& icacls $keyFile /remove:g "*${userSid}" 2>&1`,
+		`& icacls $keyFile /setowner '*S-1-5-32-544' 2>&1`,
 	} {
-		if !strings.Contains(script, want) {
-			t.Errorf("script should contain %q\n\nscript:\n%s", want, script)
+		if !strings.Contains(admin, want) {
+			t.Errorf("administrators branch should contain %q\n\nbranch:\n%s", want, admin)
+		}
+	}
+	for _, banned := range []string{"$sshDir", "${userSid}:"} {
+		if strings.Contains(admin, banned) {
+			t.Errorf("administrators branch must not contain %q\n\nbranch:\n%s", banned, admin)
+		}
+	}
+	for _, want := range []string{
+		`& icacls $sshDir /inheritance:r /grant '*S-1-5-18:(OI)(CI)(F)' /grant '*S-1-5-32-544:(OI)(CI)(F)' /grant "*${userSid}:(OI)(CI)(F)" 2>&1`,
+		`& icacls $keyFile /inheritance:r /grant '*S-1-5-18:(F)' /grant '*S-1-5-32-544:(F)' /grant "*${userSid}:(F)" 2>&1`,
+	} {
+		if !strings.Contains(user, want) {
+			t.Errorf("user branch should contain %q\n\nbranch:\n%s", want, user)
 		}
 	}
 }
