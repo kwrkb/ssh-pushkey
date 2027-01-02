@@ -84,7 +84,7 @@ the remote host. On a real run the destination path is printed too, so you can
 confirm after the fact which file was written.
 
 After a real run, the tool prints an `ssh -v` command that checks whether the
-server accepts the key, and the line to look for. Only that line counts, because a
+server accepts the key, and the lines to look for. Only those lines count, because a
 login can also succeed with another key or a password. With a jump host, the output
 contains its lines too, so look below the last `Authenticating to` line.
 

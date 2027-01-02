@@ -19,8 +19,9 @@ echo '=> Key deployed to C:\ProgramData\ssh\administrators_authorized_keys'
 echo "=> Key deployment completed!"
 cat <<'EOF'
 => To check that the server accepts this key, run:
-     ssh -v -i /home/me/.ssh/id_ed25519 -o IdentitiesOnly=yes -o IdentityAgent=none -o PubkeyAuthentication=yes -o "PreferredAuthentications=publickey,keyboard-interactive,password" -o ControlPath=none -o FingerprintHash=sha256 -o RemoteCommand=none -o SessionType=default admin@192.168.1.10 exit
-   It does if a "Server accepts key:" line with this key follows the last "Authenticating to" line:
+     ssh -v -i /home/me/.ssh/id_ed25519 -o IdentitiesOnly=yes -o IdentityAgent=none -o PubkeyAuthentication=yes -o "PreferredAuthentications=publickey,keyboard-interactive,password" -o ControlPath=none -o FingerprintHash=sha256 -o "PubkeyAcceptedKeyTypes=-*-cert-v01@openssh.com" -o PKCS11Provider=none -o RemoteCommand=none -o SessionType=default admin@192.168.1.10 exit
+   Below the last "Authenticating to" line, find the "Offering public key:" line with this key:
      ED25519 SHA256:Zm9yIGRlbW8gb25seSwgbm90IGEgcmVhbCBrZXkgISE
-   Only that line counts: a login can succeed with another key or a password.
+   The server accepts the key if the next line is "Server accepts key:". The login itself does not tell:
+   it can succeed with another key or a password.
 EOF

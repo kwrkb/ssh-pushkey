@@ -183,8 +183,11 @@ var loginOptions = map[string]bool{
 //   - パスワードなども許すのは、鍵より先にそれを求めるサーバー（AuthenticationMethods password,publickey）で、
 //     鍵を試す段階まで進めるため。
 //   - FingerprintHash=sha256 が無いと、ssh_config で md5 にしている場合に、案内する指紋と形式が合わない。
+//   - 証明書とトークンの鍵は、IdentitiesOnly=yes でも -i の鍵より先に使われるので外す。PubkeyAcceptedKeyTypes は
+//     PubkeyAcceptedAlgorithms の古い名前で、8.5 より前の ssh にも通じる。
 var verifyArgs = []string{"-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none", "-o", "PubkeyAuthentication=yes",
-	"-o", "PreferredAuthentications=publickey,keyboard-interactive,password", "-o", "ControlPath=none", "-o", "FingerprintHash=sha256"}
+	"-o", "PreferredAuthentications=publickey,keyboard-interactive,password", "-o", "ControlPath=none", "-o", "FingerprintHash=sha256",
+	"-o", "PubkeyAcceptedKeyTypes=-*-cert-v01@openssh.com", "-o", "PKCS11Provider=none"}
 
 // verboseKeyTypes は、ssh -v が鍵の種類として表示する名前。証明書は同じ指紋で "ED25519-CERT" のように
 // 表示されるので、指紋と並べて示し、鍵そのものが受け付けられたことを見分けられるようにする。
@@ -198,6 +201,7 @@ var verboseKeyTypes = map[string]string{
 //
 // ログインできたかどうかでは、別の鍵で通った場合と見分けられない。sshd は鍵を受け付ける時点で
 // 「Server accepts key:」を返すので、その行で確かめてもらう。秘密鍵が無くても、ここまでは進む。
+// 7.9 より前の ssh はこの行に指紋を出さないので、指紋は直前の「Offering public key:」の行で見てもらう。
 // 踏み台の ssh も同じ -v の出力に混ざるので、接続先の認証が始まった後の行だけを見てもらう。
 func verifyHint(pubKey, keySource string, o sshOptions, overrides []string) string {
 	pk, _, _, _, err := ssh.ParseAuthorizedKey([]byte(pubKey))
@@ -219,7 +223,8 @@ func verifyHint(pubKey, keySource string, o sshOptions, overrides []string) stri
 	switch {
 	case keySource == agentKeySource:
 		key = "KEY.pub"
-		notes = append(notes, "Save the public key as KEY.pub first; ssh-add -L prints it.")
+		// Windows PowerShell 5.1 の > は UTF-16 で書き、ssh が読めないので、リダイレクトは勧めない。
+		notes = append(notes, "First save this line as KEY.pub with a text editor:\n     "+strings.TrimSpace(string(ssh.MarshalAuthorizedKey(pk))))
 	case !ok:
 		key = "KEY"
 		notes = append(notes, "Replace KEY with "+keyPath+", quoted for your shell.")
@@ -257,15 +262,16 @@ func verifyHint(pubKey, keySource string, o sshOptions, overrides []string) stri
 	}
 
 	if !hasPrivate {
-		notes = append(notes, "The private key was not found next to a .pub file, so the login itself may fail. That line still counts.")
+		notes = append(notes, "The private key was not found next to a .pub file, so the login itself may fail. The two lines still tell.")
 	}
 	if o.insecure {
 		notes = append(notes, "Unlike --insecure, this command verifies the host key. If it stops there, the key was not checked.")
 	}
 	var sb strings.Builder
 	sb.WriteString("=> To check that the server accepts this key, run:\n     ssh -v " + strings.Join(args, " ") + "\n")
-	sb.WriteString("   It does if a \"Server accepts key:\" line with this key follows the last \"Authenticating to\" line:\n     " + want + "\n")
-	sb.WriteString("   Only that line counts: a login can succeed with another key or a password.\n")
+	sb.WriteString("   Below the last \"Authenticating to\" line, find the \"Offering public key:\" line with this key:\n     " + want + "\n")
+	sb.WriteString("   The server accepts the key if the next line is \"Server accepts key:\". The login itself does not tell:\n")
+	sb.WriteString("   it can succeed with another key or a password.\n")
 	for _, n := range notes {
 		sb.WriteString("   " + n + "\n")
 	}

@@ -479,7 +479,8 @@ func TestVerifyHint(t *testing.T) {
 		return q
 	}
 	const fixed = ` -o IdentitiesOnly=yes -o IdentityAgent=none -o PubkeyAuthentication=yes` +
-		` -o "PreferredAuthentications=publickey,keyboard-interactive,password" -o ControlPath=none -o FingerprintHash=sha256`
+		` -o "PreferredAuthentications=publickey,keyboard-interactive,password" -o ControlPath=none -o FingerprintHash=sha256` +
+		` -o "PubkeyAcceptedKeyTypes=-*-cert-v01@openssh.com" -o PKCS11Provider=none`
 	const noPrivate, hostKey = "private key was not found", "verifies the host key"
 	overrides := []string{"RemoteCommand=none", "SessionType=default", "StdinNull=no", "ForkAfterAuthentication=no"}
 	const overridden = " -o RemoteCommand=none -o SessionType=default"
@@ -499,7 +500,7 @@ func TestVerifyHint(t *testing.T) {
 			"identitiesonly yes", " PreferredAuthentications = password", "LogLevel=ERROR", "PubkeyAcceptedAlgorithms=ssh-rsa", "PKCS11Provider=/x.so", "FingerprintHash=md5", "ConnectTimeout 5"}}, nil,
 			[]string{fixed + ` -p 2222 -o ProxyJump=bastion -o "ConnectTimeout 5" u@h exit` + "\n"},
 			[]string{"old", "= password", "LogLevel", "identitiesonly yes", "ssh-rsa", "x.so", "md5"}},
-		{"from ssh-agent", agentKeySource, sshOptions{port: 2222}, nil, []string{"ssh -v -i KEY.pub" + fixed + " -p 2222 u@h exit\n", "ssh-add -L"}, []string{agentKeySource}},
+		{"from ssh-agent", agentKeySource, sshOptions{port: 2222}, nil, []string{"ssh -v -i KEY.pub" + fixed + " -p 2222 u@h exit\n", "save this line as KEY.pub", "     " + strings.TrimSuffix(key, " x@y") + "\n"}, []string{agentKeySource}},
 		{"option no shell agrees on", withPrivate + ".pub", sshOptions{options: []string{"ProxyCommand=nc %h %p", "ConnectTimeout=5"}}, nil,
 			[]string{fixed + " -o ConnectTimeout=5 u@h exit\n", "add your option -o ProxyCommand=nc %h %p,"}, nil},
 		{"path no shell agrees on", "/a$b/id.pub", sshOptions{}, nil, []string{"ssh -v -i KEY -o", "Replace KEY with /a$b/id.pub,"}, nil},
@@ -513,7 +514,7 @@ func TestVerifyHint(t *testing.T) {
 				tt.o.dest = "u@h"
 			}
 			got := verifyHint(key, tt.source, tt.o, tt.overrides)
-			for _, want := range append(tt.want, "     ED25519 "+ssh.FingerprintSHA256(pk)+"\n", "Server accepts key:") {
+			for _, want := range append(tt.want, "     ED25519 "+ssh.FingerprintSHA256(pk)+"\n", "Offering public key:", "Server accepts key:") {
 				if !strings.Contains(got, want) {
 					t.Errorf("hint should contain %q, got:\n%s", want, got)
 				}

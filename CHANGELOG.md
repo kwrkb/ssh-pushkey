@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
-- After deploying a key, or finding it already there, the tool prints an `ssh -v` command that checks whether the server accepts the key, and the line to look for. Only that line counts, because a login can succeed with another key or a password. The command works in `cmd.exe`, PowerShell and bash, and keeps your `-p` and `-o` options, except those that choose the login key or the authentication method. Notes follow when something needs your attention, such as a key that came from ssh-agent, or an option that cannot be quoted the same way in all of these shells.
+- After deploying a key, or finding it already there, the tool prints an `ssh -v` command that checks whether the server accepts the key, and the lines to look for. Only those lines count, because a login can succeed with another key or a password. The command works in `cmd.exe`, PowerShell and bash, and keeps your `-p` and `-o` options, except those that choose the login key or the authentication method. Notes follow when something needs your attention, such as a key that came from ssh-agent, or an option that cannot be quoted the same way in all of these shells.
 
 ### Fixed
 
