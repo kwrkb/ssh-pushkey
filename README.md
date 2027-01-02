@@ -124,7 +124,7 @@ Use `--insecure` to skip host key verification. **This is not recommended** as i
 
 ACL entries use well-known SIDs (`S-1-5-18` for SYSTEM, `S-1-5-32-544` for Administrators) instead of localized group names, ensuring correct behavior on non-English Windows installations and domain environments.
 
-**Several administrators on one server:** versions up to 1.9.5 gave each administrator who deployed a key personal write access to the shared `administrators_authorized_keys`, which locks the *other* administrators out of key login. Deploy again with this version. If other administrators still have an entry, it changes nothing and lists them with the commands that remove them. Once those are gone, **deploy once more**: that run removes your own entry.
+**Several administrators on one server:** versions up to 1.9.5 gave each administrator who deployed a key personal write access to the shared `administrators_authorized_keys`, which locks the *other* administrators out of key login. Deploy again with this version. If other administrators still have an entry, it changes nothing and lists them with the commands that remove them. Once those are gone, **deploy once more**: that run removes your own entry. Those versions also left the same entries on `C:\ProgramData\ssh`. They do not block logins, but the account keeps full control of that directory, which holds `sshd_config` and the host keys, even after it leaves the Administrators group. The tool leaves that directory alone, so remove the entries yourself: run `icacls "C:\ProgramData\ssh" /remove:g "<DOMAIN or PC name>\<user>"` as an administrator. `icacls` cannot remove the entry of a deleted account; use the Security tab in the folder's properties for that.
 
 ## Build
 
