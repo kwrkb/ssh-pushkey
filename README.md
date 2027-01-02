@@ -60,7 +60,7 @@ Some versions of `ssh` reject a Windows domain account on the command line (`DOM
 When `-i` is not specified, ssh-pushkey discovers one public key automatically (unlike `ssh-copy-id`, which installs every key in the agent):
 
 1. **ssh-agent** — runs `ssh-add -L`; uses the first key if available
-2. **File fallback** — globs `~/.ssh/id_*.pub` and picks the newest by modification time
+2. **File fallback** — globs `~/.ssh/id_*.pub` and picks the newest by modification time (certificates, `*-cert.pub`, are ignored)
 3. If neither source provides a key, exits with an error
 
 Supported key types include `ed25519`, `rsa`, `ecdsa`, and FIDO/U2F (`sk-ssh-ed25519`, `sk-ecdsa-sha2-nistp256`).
@@ -74,7 +74,7 @@ Supported key types include `ed25519`, `rsa`, `ecdsa`, and FIDO/U2F (`sk-ssh-ed2
 | `-o` | - | Option passed to `ssh` as is, for example `-o IdentityFile=~/.ssh/old`. Repeatable |
 | `-n`, `--dry-run` | `false` | Preview the deployment target without writing the key |
 | `--insecure` | `false` | Skip host key verification (not recommended) |
-| `--help` | - | Show help |
+| `-h`, `--help` | - | Show help |
 | `--version` | - | Show version |
 
 `--dry-run` reports which file the key *would* go to and whether it is already

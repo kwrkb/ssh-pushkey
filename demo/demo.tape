@@ -5,7 +5,7 @@ Require bash
 
 Set Shell bash
 Set FontSize 16
-Set Width 800
+Set Width 860
 Set Height 400
 Set Theme "Catppuccin Mocha"
 Set TypingSpeed 50ms

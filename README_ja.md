@@ -60,7 +60,7 @@ ssh-pushkey myserver        # ~/.ssh/config の Host エイリアス
 `-i` 未指定時、公開鍵を 1 本だけ自動で選ぶ（agent の鍵をすべて登録する `ssh-copy-id` とは異なる）:
 
 1. **ssh-agent** — `ssh-add -L` を実行し、鍵があれば最初の鍵を使用
-2. **ファイルフォールバック** — `~/.ssh/id_*.pub` を glob し、更新日時が最新のものを選択
+2. **ファイルフォールバック** — `~/.ssh/id_*.pub` を glob し、更新日時が最新のものを選択（証明書 `*-cert.pub` は除く）
 3. どちらにも鍵がなければエラー終了
 
 対応鍵タイプ: `ed25519`, `rsa`, `ecdsa`, FIDO/U2F (`sk-ssh-ed25519`, `sk-ecdsa-sha2-nistp256`)
@@ -74,7 +74,7 @@ ssh-pushkey myserver        # ~/.ssh/config の Host エイリアス
 | `-o` | - | `ssh` にそのまま渡すオプション。例: `-o IdentityFile=~/.ssh/old`。複数指定できる |
 | `-n`, `--dry-run` | `false` | 書き込まずに配置先だけをプレビュー |
 | `--insecure` | `false` | ホスト鍵検証をスキップ（非推奨） |
-| `--help` | - | ヘルプ表示 |
+| `-h`, `--help` | - | ヘルプ表示 |
 | `--version` | - | バージョン表示 |
 
 `--dry-run` は「どのファイルに配置されるか」と「既に登録済みか」だけを報告し、書き込みも

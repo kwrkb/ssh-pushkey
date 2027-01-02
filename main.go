@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"errors"
 	"flag"
 	"fmt"
@@ -41,7 +42,7 @@ Options:
   -n, --dry-run          preview the deployment target without writing the key
                          (still logs in)
   --insecure             skip host key verification (vulnerable to MITM)
-  --help                 print this help
+  -h, --help             print this help
   --version              print version
 
 Examples:
@@ -87,8 +88,12 @@ func main() {
 		os.Exit(0)
 	}
 
-	if flag.NArg() != 1 {
+	if flag.NArg() == 0 {
 		flag.Usage()
+		os.Exit(1)
+	}
+	if flag.NArg() > 1 {
+		fmt.Fprintf(os.Stderr, "Error: %v\n", extraArgsError(flag.Args()))
 		os.Exit(1)
 	}
 
@@ -159,6 +164,15 @@ func main() {
 	}
 }
 
+// extraArgsError は、接続先の後ろに引数が続いたときのエラーを返す。flag は接続先で解析をやめるので、
+// 後ろに書いたオプションもここに来る。
+func extraArgsError(args []string) error {
+	if strings.HasPrefix(args[1], "-") {
+		return fmt.Errorf("options must come before the host: put %s before %s", args[1], args[0])
+	}
+	return fmt.Errorf("unexpected argument after the host: %q (only one host can be given)", args[1])
+}
+
 // optionList は繰り返し指定できる -o の値を、順番どおりにためる。
 type optionList []string
 
@@ -192,6 +206,10 @@ func loginHint(err error, conn *sshConn) string {
 // ~/.ssh/id_*.pub file.
 func resolveKey(explicitPath string) (key, source string, err error) {
 	if explicitPath != "" {
+		explicitPath, err = expandHome(explicitPath)
+		if err != nil {
+			return "", "", err
+		}
 		k, err := readPubKey(explicitPath)
 		return k, explicitPath, err
 	}
@@ -211,6 +229,19 @@ func resolveKey(explicitPath string) (key, source string, err error) {
 	return k, path, nil
 }
 
+// expandHome は先頭の ~/ をホームディレクトリに置き換える。cmd.exe と Windows PowerShell 5.1 は
+// ~ を展開せずに渡してくる。~\ を区切りとみなすのは Windows だけ。
+func expandHome(path string) (string, error) {
+	if len(path) < 2 || path[0] != '~' || !os.IsPathSeparator(path[1]) {
+		return path, nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", fmt.Errorf("cannot determine home directory: %w", err)
+	}
+	return filepath.Join(home, path[2:]), nil
+}
+
 // parseSshAddOutput extracts the first key line from ssh-add -L output.
 // Returns empty string if the output contains no valid keys.
 func parseSshAddOutput(output string) string {
@@ -227,7 +258,11 @@ func parseSshAddOutput(output string) string {
 	return ""
 }
 
+// looksLikeKeyType は証明書（ssh-ed25519-cert-v01@openssh.com など）を含めない。ssh-add -L は、鍵と証明書を並べて出す。
 func looksLikeKeyType(s string) bool {
+	if strings.Contains(s, "-cert-v") {
+		return false
+	}
 	return strings.HasPrefix(s, "ssh-") ||
 		strings.HasPrefix(s, "ecdsa-") ||
 		strings.HasPrefix(s, "sk-ssh-") ||
@@ -257,8 +292,13 @@ func validatePubKeyLine(line string) (string, error) {
 	if trimmed == "" {
 		return "", fmt.Errorf("public key line is empty")
 	}
-	if _, _, _, _, err := ssh.ParseAuthorizedKey([]byte(trimmed)); err != nil {
+	pk, _, _, _, err := ssh.ParseAuthorizedKey([]byte(trimmed))
+	if err != nil {
 		return "", fmt.Errorf("invalid public key format: %w", err)
+	}
+	// authorized_keys に証明書を書いても、sshd は鍵でも証明書でもログインさせない。
+	if _, ok := pk.(*ssh.Certificate); ok {
+		return "", fmt.Errorf("this is an SSH certificate, which does not work in authorized_keys; use the public key it was issued for")
 	}
 	return trimmed, nil
 }
@@ -273,7 +313,8 @@ func pubKeyBlob(line string) (string, error) {
 	return strings.TrimSpace(string(ssh.MarshalAuthorizedKey(pk))), nil
 }
 
-// findNewestPubKey returns the path to the newest ~/.ssh/id_*.pub file by mtime.
+// findNewestPubKey returns the path to the newest ~/.ssh/id_*.pub file by mtime,
+// ignoring certificates (id_*-cert.pub).
 func findNewestPubKey() (string, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -294,6 +335,9 @@ func findNewestPubKeyIn(sshDir string) (string, error) {
 	var newest string
 	var newestTime int64
 	for _, m := range matches {
+		if strings.HasSuffix(m, "-cert.pub") {
+			continue
+		}
 		info, err := os.Stat(m)
 		if err != nil {
 			continue
@@ -313,6 +357,15 @@ func readPubKey(path string) (string, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return "", fmt.Errorf("cannot read public key file: %w", err)
+	}
+
+	// Windows PowerShell 5.1 の > は UTF-16 で、一部のエディターは BOM 付きの UTF-8 で保存する。
+	if bytes.HasPrefix(data, []byte("\xff\xfe")) || bytes.HasPrefix(data, []byte("\xfe\xff")) {
+		return "", fmt.Errorf("public key file is encoded in UTF-16; save it as UTF-8: %s", path)
+	}
+	data = bytes.TrimPrefix(data, []byte("\xef\xbb\xbf"))
+	if bytes.Contains(data, []byte("PRIVATE KEY-----")) {
+		return "", fmt.Errorf("%s is a private key; specify the public key, usually %s.pub", path, path)
 	}
 
 	var nonEmpty []string

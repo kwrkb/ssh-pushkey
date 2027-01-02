@@ -1,11 +1,16 @@
 package main
 
 import (
+	"crypto/ed25519"
+	"crypto/rand"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
+
+	"golang.org/x/crypto/ssh"
 )
 
 // テスト用に固定の正規 ed25519 公開鍵
@@ -301,5 +306,129 @@ func TestLoginHint(t *testing.T) {
 	}
 	if got := loginHint(errSSHFailed, &sshConn{dest: "admin@host", batch: true}); !strings.Contains(got, "not a terminal") {
 		t.Errorf("no hint for a run without a terminal: %q", got)
+	}
+}
+
+func TestExpandHome(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+
+	want := filepath.Join(home, ".ssh", "id_rsa.pub")
+	tests := map[string]string{
+		"~/.ssh/id_rsa.pub": want,
+		".ssh/id_rsa.pub":   ".ssh/id_rsa.pub",
+		"./~/key.pub":       "./~/key.pub",
+		"~other/key.pub":    "~other/key.pub",
+		"~":                 "~",
+	}
+	// Windows 以外では、~\ で始まるのはただのファイル名。
+	tests[`~\.ssh\id_rsa.pub`] = `~\.ssh\id_rsa.pub`
+	if runtime.GOOS == "windows" {
+		tests[`~\.ssh\id_rsa.pub`] = want
+	}
+	for in, want := range tests {
+		got, err := expandHome(in)
+		if err != nil || got != want {
+			t.Errorf("expandHome(%q) = %q, %v, want %q", in, got, err, want)
+		}
+	}
+}
+
+func TestResolveKey_ExpandsHome(t *testing.T) {
+	path := writeTempPubKey(t, validEd25519PubKey+"\n")
+	t.Setenv("HOME", filepath.Dir(path))
+	t.Setenv("USERPROFILE", filepath.Dir(path))
+
+	_, source, err := resolveKey("~/" + filepath.Base(path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if source != path {
+		t.Errorf("source = %q, want %q", source, path)
+	}
+}
+
+func TestExtraArgsError(t *testing.T) {
+	tests := []struct {
+		args []string
+		want string
+	}{
+		{[]string{"u@h", "-p", "2222"}, "options must come before the host: put -p before u@h"},
+		{[]string{"u@h", "u@h2"}, "unexpected argument after the host"},
+	}
+	for _, tt := range tests {
+		if err := extraArgsError(tt.args); !strings.Contains(err.Error(), tt.want) {
+			t.Errorf("extraArgsError(%q) = %v, want it to contain %q", tt.args, err, tt.want)
+		}
+	}
+}
+
+// testCertificate は validEd25519PubKey に対する SSH 証明書の行を返す。
+func testCertificate(t *testing.T) string {
+	t.Helper()
+	pub, _, _, _, err := ssh.ParseAuthorizedKey([]byte(validEd25519PubKey))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ca, err := ssh.NewSignerFromKey(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert := &ssh.Certificate{Key: pub, CertType: ssh.UserCert, ValidBefore: ssh.CertTimeInfinity}
+	if err := cert.SignCert(rand.Reader, ca); err != nil {
+		t.Fatal(err)
+	}
+	return strings.TrimSpace(string(ssh.MarshalAuthorizedKey(cert)))
+}
+
+func TestCertificatesAreNotDeployed(t *testing.T) {
+	cert := testCertificate(t)
+
+	if _, err := readPubKey(writeTempPubKey(t, cert+"\n")); err == nil || !strings.Contains(err.Error(), "SSH certificate") {
+		t.Errorf("-i with a certificate: err = %v", err)
+	}
+	if got := parseSshAddOutput(cert + "\n" + validEd25519PubKey + "\n"); got != validEd25519PubKey {
+		t.Errorf("parseSshAddOutput picked %q", got)
+	}
+
+	dir := t.TempDir()
+	key := filepath.Join(dir, "id_ed25519.pub")
+	certPath := filepath.Join(dir, "id_ed25519-cert.pub")
+	for path, age := range map[string]time.Duration{key: time.Hour, certPath: 0} {
+		if err := os.WriteFile(path, nil, 0644); err != nil {
+			t.Fatal(err)
+		}
+		mtime := time.Now().Add(-age)
+		if err := os.Chtimes(path, mtime, mtime); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got, err := findNewestPubKeyIn(dir); err != nil || got != key {
+		t.Errorf("findNewestPubKeyIn = %q, %v, want %q", got, err, key)
+	}
+	if err := os.Remove(key); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := findNewestPubKeyIn(dir); err == nil {
+		t.Error("a directory with only a certificate must be reported as having no public key")
+	}
+}
+
+func TestReadPubKey_WrongFiles(t *testing.T) {
+	if got, err := readPubKey(writeTempPubKey(t, "\ufeff"+validEd25519PubKey+"\r\n")); err != nil || got != validEd25519PubKey {
+		t.Errorf("UTF-8 with BOM: %q, %v", got, err)
+	}
+	if _, err := readPubKey(writeTempPubKey(t, "\xff\xfes\x00s\x00h\x00")); err == nil || !strings.Contains(err.Error(), "UTF-16") {
+		t.Errorf("UTF-16: err = %v", err)
+	}
+	// 秘密鍵に見える行を、ソースにそのまま書かない。
+	private := "-----BEGIN OPENSSH " + "PRIVATE KEY-----\nAAAA\n-----END OPENSSH " + "PRIVATE KEY-----\n"
+	if _, err := readPubKey(writeTempPubKey(t, private)); err == nil || !strings.Contains(err.Error(), "is a private key") {
+		t.Errorf("private key: err = %v", err)
 	}
 }
