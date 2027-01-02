@@ -414,11 +414,11 @@ func TestIntegration_RejectedKeyFile(t *testing.T) {
 	purgeDeleted := "$a.PurgeAccessRules([Security.Principal.SecurityIdentifier]'" + deleted + "'); Set-Acl -LiteralPath $f $a"
 	tests := []struct {
 		name, breakCmd, inSDDL, fixCmd string
-		adminOnly                      bool // 所有者を他人に変えるには管理者権限が要る
+		adminOnly                      bool // 所有者の変更と、Windows PowerShell 5.1 の Set-Acl には管理者権限が要る
 	}{
 		{"writer", "icacls $keyFile /grant '*" + other + ":(W)'", "BG", `/remove:g "*` + other + `"`, false},
 		{"delete only", "icacls $keyFile /grant '*" + other + ":(D)'", "BG", `/remove:g "*` + other + `"`, false},
-		{"deleted account", grantDeleted, deleted, purgeDeleted, false},
+		{"deleted account", grantDeleted, deleted, purgeDeleted, true},
 		{"owner", "icacls $keyFile /setowner '*" + other + "'", "BG", `/setowner "*S-1-5-32-544"`, true},
 	}
 	for _, tt := range tests {
