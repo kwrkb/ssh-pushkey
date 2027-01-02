@@ -320,6 +320,24 @@ func TestIntegration_KeyAuthAfterDeploy(t *testing.T) {
 	})
 }
 
+// writeEphemeralKey は秘密鍵を一時フォルダに書き、authorized_keys の行と秘密鍵のパスを返す。
+func writeEphemeralKey(t *testing.T, priv any) (pubLine, keyPath string) {
+	t.Helper()
+	signer, err := ssh.NewSignerFromKey(priv)
+	if err != nil {
+		t.Fatalf("create signer: %v", err)
+	}
+	block, err := ssh.MarshalPrivateKey(priv, "")
+	if err != nil {
+		t.Fatalf("marshal private key: %v", err)
+	}
+	keyPath = filepath.Join(t.TempDir(), "key")
+	if err := os.WriteFile(keyPath, pem.EncodeToMemory(block), 0600); err != nil {
+		t.Fatal(err)
+	}
+	return strings.TrimSpace(string(ssh.MarshalAuthorizedKey(signer.PublicKey()))) + " ssh-pushkey-itest-ephemeral", keyPath
+}
+
 func testKeyAuthAfterDeploy(t *testing.T, priv any) {
 	t.Helper()
 	env := loadTestEnv(t)
@@ -329,19 +347,7 @@ func testKeyAuthAfterDeploy(t *testing.T, priv any) {
 	// 期待する配置先と一致しなければ、鍵ファイルに触る前に止まる。
 	isAdmin := resolveExpectedTarget(t, conn)
 
-	signer, err := ssh.NewSignerFromKey(priv)
-	if err != nil {
-		t.Fatalf("create signer: %v", err)
-	}
-	pubLine := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(signer.PublicKey()))) + " ssh-pushkey-itest-ephemeral"
-	block, err := ssh.MarshalPrivateKey(priv, "")
-	if err != nil {
-		t.Fatalf("marshal private key: %v", err)
-	}
-	keyPath := filepath.Join(t.TempDir(), "key")
-	if err := os.WriteFile(keyPath, pem.EncodeToMemory(block), 0600); err != nil {
-		t.Fatal(err)
-	}
+	pubLine, keyPath := writeEphemeralKey(t, priv)
 	keyConn := keyOnlyConn(t, env, keyPath)
 
 	restore := backupRemoteKeyFile(t, conn, remoteKeyFileExpr(isAdmin))
@@ -389,6 +395,94 @@ func testKeyAuthAfterDeploy(t *testing.T, priv any) {
 // keyFileStateExpr は、鍵ファイルの内容と、鍵ファイル・ディレクトリの所有者と ACL を 1 行で返す
 // PowerShell 片。エラーのときに何も変わっていないことを比べるため。
 const keyFileStateExpr = "; Write-Output ('STATE:' + (Get-FileHash $keyFile).Hash + ' ' + (Get-Acl $keyFile).Sddl + ' ' + (Get-Acl (Split-Path -Parent $keyFile)).Sddl)"
+
+// TestIntegration_KeyFileEncoding は、UTF-16 の鍵ファイルには何も変えずに失敗し、案内したコマンドで
+// 直ることと、UTF-8 の BOM は sshd が読めるので受け付けることを確かめる（Issue #51）。
+func TestIntegration_KeyFileEncoding(t *testing.T) {
+	env := loadTestEnv(t)
+	conn := testConn(t, env)
+	keyFileExpr := remoteKeyFileExpr(resolveExpectedTarget(t, conn))
+	restore := backupRemoteKeyFile(t, conn, keyFileExpr)
+	defer restore()
+
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	existing, keyPath := writeEphemeralKey(t, priv)
+	keyConn := keyOnlyConn(t, env, keyPath)
+	// 内容だけを書き換えるので、ACL は正しいまま残る。
+	if err := DeployKey(conn, existing, false); err != nil {
+		t.Fatalf("key deployment failed: %v", err)
+	}
+	seed := func(encoding string) string {
+		return keyFileExpr + "; [IO.File]::WriteAllText($keyFile, '" + existing + "' + \"`n\", (" + encoding + "))" + keyFileStateExpr
+	}
+
+	for _, tt := range []struct{ name, encoding string }{
+		{"UTF-16LE", "[Text.Encoding]::Unicode"},
+		{"UTF-16BE", "[Text.Encoding]::BigEndianUnicode"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			before, err := conn.runPowerShell(seed(tt.encoding))
+			if err != nil {
+				t.Fatalf("failed to write the key file: %v", err)
+			}
+			var rejected error
+			for _, run := range []struct {
+				name, key string
+				dryRun    bool
+			}{
+				{"new key", newTestPubKeyBlob(t) + " ssh-pushkey-itest-new", false},
+				{"existing key", existing, false},
+				{"dry-run", existing, true},
+			} {
+				rejected = DeployKey(conn, run.key, run.dryRun)
+				if rejected == nil || !strings.Contains(rejected.Error(), "encoded in "+tt.name+",") {
+					t.Fatalf("%s: err = %v, want an encoding error", run.name, rejected)
+				}
+			}
+			after, err := conn.runPowerShell(keyFileExpr + keyFileStateExpr)
+			if err != nil {
+				t.Fatalf("read key file state: %v", err)
+			}
+			if b, a := markerValue(before, "STATE:"), markerValue(after, "STATE:"); a != b {
+				t.Errorf("a rejected key file must not be changed\nbefore: %s\nafter:  %s", b, a)
+			}
+
+			// 案内したコマンドをエラー文から取り出して、そのまま動かす。
+			_, fix, _ := strings.Cut(rejected.Error(), "$f = ")
+			fix, _, _ = strings.Cut(fix, "\n")
+			out, err := conn.runPowerShell("$f = " + fix + "; Remove-Item -LiteralPath \"$f.bak\"; " + keyFileExpr + keyFileStateExpr)
+			if err != nil {
+				t.Fatalf("the suggested command failed: %v", err)
+			}
+			_, aclBefore, _ := strings.Cut(markerValue(before, "STATE:"), " ")
+			_, aclAfter, _ := strings.Cut(markerValue(out, "STATE:"), " ")
+			if aclBefore != aclAfter {
+				t.Errorf("the suggested command must keep the ACL\nbefore: %s\nafter:  %s", aclBefore, aclAfter)
+			}
+			if err := DeployKey(conn, existing, false); err != nil {
+				t.Errorf("deployment should succeed after the suggested command: %v", err)
+			}
+			if _, err := keyConn.runPowerShell("exit 0"); err != nil {
+				t.Errorf("login with the converted key failed: %v", err)
+			}
+		})
+	}
+
+	t.Run("UTF-8 with BOM", func(t *testing.T) {
+		if _, err := conn.runPowerShell(seed("New-Object Text.UTF8Encoding $true")); err != nil {
+			t.Fatalf("failed to write the key file: %v", err)
+		}
+		if err := DeployKey(conn, newTestPubKeyBlob(t)+" ssh-pushkey-itest-new", false); err != nil {
+			t.Errorf("a UTF-8 file with a BOM should be accepted: %v", err)
+		}
+		if _, err := keyConn.runPowerShell("exit 0"); err != nil {
+			t.Errorf("login with the key on the first line failed: %v", err)
+		}
+	})
+}
 
 // TestIntegration_RejectedKeyFile は、sshd が無視する状態の鍵ファイルに対して、何も変えずに失敗し、
 // 案内したコマンドで直ることを確かめる（Issue #52）。

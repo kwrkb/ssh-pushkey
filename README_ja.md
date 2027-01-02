@@ -131,7 +131,7 @@ go build -ldflags "-X main.version=$(git describe --tags --abbrev=0)" -o ssh-pus
 
 ACL エントリはローカライズされたグループ名ではなく Well-known SID（`S-1-5-18`: SYSTEM、`S-1-5-32-544`: Administrators）を使用する。非英語版 Windows やドメイン環境でも正しく動作する。
 
-自分・`SYSTEM`・`Administrators`・`TrustedInstaller` 以外のアカウントが所有しているか、書き込めるファイルの鍵は、sshd が受け付けない。鍵ファイルがその状態なら、何も変更せずに、該当するアカウントと直すための `icacls` コマンドを表示し、エラーで終了する。
+自分・`SYSTEM`・`Administrators`・`TrustedInstaller` 以外のアカウントが所有しているか、書き込めるファイルの鍵は、sshd が受け付けない。鍵ファイルがその状態なら、何も変更せずに、該当するアカウントと直すための `icacls` コマンドを表示し、エラーで終了する。sshd が読めない UTF-16 の鍵ファイルでも、同じように変換方法を表示して終了する。
 
 **1 台のサーバーに管理者が複数いる場合:** 2.0.1 までの版は、共有の `administrators_authorized_keys` に、配置した管理者個人の書き込み権限を付けていた。これがあると、**他の**管理者は鍵でログインできない。新しい版でもう一度配置すると、自分の権限は取り除かれ、残っている他の人の権限が表示される。同じ権限は `C:\ProgramData\ssh` にも残っているが、ログインの妨げにはならず、ツールもこのディレクトリには触れない。消すには、管理者として `icacls "C:\ProgramData\ssh" /remove:g "<ドメイン名か PC 名>\<ユーザー名>"` を実行する。
 
