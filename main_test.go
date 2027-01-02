@@ -479,7 +479,7 @@ func TestVerifyHint(t *testing.T) {
 		return q
 	}
 	const fixed = ` -o IdentitiesOnly=yes -o IdentityAgent=none -o PubkeyAuthentication=yes` +
-		` -o "PreferredAuthentications=publickey,keyboard-interactive,password" -o ControlPath=none`
+		` -o "PreferredAuthentications=publickey,keyboard-interactive,password" -o ControlPath=none -o FingerprintHash=sha256`
 	const noPrivate, hostKey = "private key was not found", "verifies the host key"
 	overrides := []string{"RemoteCommand=none", "SessionType=default", "StdinNull=no", "ForkAfterAuthentication=no"}
 	const overridden = " -o RemoteCommand=none -o SessionType=default"
@@ -496,18 +496,22 @@ func TestVerifyHint(t *testing.T) {
 		{"old ssh", withPrivate + ".pub", sshOptions{}, nil, []string{fixed + " u@h exit\n"}, []string{"RemoteCommand"}},
 		{"only .pub", pubOnly, sshOptions{}, nil, []string{"ssh -v -i " + quoted(pubOnly) + fixed + " u@h exit\n", noPrivate}, nil},
 		{"port and options", withPrivate + ".pub", sshOptions{port: 2222, options: []string{"ProxyJump=bastion", "IdentityFile=~/.ssh/old",
-			"identitiesonly yes", " PreferredAuthentications = password", "LogLevel=ERROR", "PubkeyAcceptedAlgorithms=ssh-rsa", "PKCS11Provider=/x.so", "ConnectTimeout 5"}}, nil,
+			"identitiesonly yes", " PreferredAuthentications = password", "LogLevel=ERROR", "PubkeyAcceptedAlgorithms=ssh-rsa", "PKCS11Provider=/x.so", "FingerprintHash=md5", "ConnectTimeout 5"}}, nil,
 			[]string{fixed + ` -p 2222 -o ProxyJump=bastion -o "ConnectTimeout 5" u@h exit` + "\n"},
-			[]string{"old", "= password", "LogLevel", "identitiesonly yes", "ssh-rsa", "x.so"}},
+			[]string{"old", "= password", "LogLevel", "identitiesonly yes", "ssh-rsa", "x.so", "md5"}},
 		{"from ssh-agent", agentKeySource, sshOptions{port: 2222}, nil, []string{"ssh -v -i KEY.pub" + fixed + " -p 2222 u@h exit\n", "ssh-add -L"}, []string{agentKeySource}},
 		{"option no shell agrees on", withPrivate + ".pub", sshOptions{options: []string{"ProxyCommand=nc %h %p", "ConnectTimeout=5"}}, nil,
 			[]string{fixed + " -o ConnectTimeout=5 u@h exit\n", "add your option -o ProxyCommand=nc %h %p,"}, nil},
 		{"path no shell agrees on", "/a$b/id.pub", sshOptions{}, nil, []string{"ssh -v -i KEY -o", "Replace KEY with /a$b/id.pub,"}, nil},
+		{"destination no shell agrees on", withPrivate + ".pub", sshOptions{dest: "sales$account@h"}, nil,
+			[]string{fixed + " HOST exit\n", "Replace HOST with sales$account@h,"}, []string{"sales$account@h exit"}},
 		{"insecure", withPrivate + ".pub", sshOptions{insecure: true}, nil, []string{hostKey}, []string{"StrictHostKeyChecking"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			tt.o.dest = "u@h"
+			if tt.o.dest == "" {
+				tt.o.dest = "u@h"
+			}
 			got := verifyHint(key, tt.source, tt.o, tt.overrides)
 			for _, want := range append(tt.want, "     ED25519 "+ssh.FingerprintSHA256(pk)+"\n", "Server accepts key:") {
 				if !strings.Contains(got, want) {

@@ -172,7 +172,7 @@ var loginOptions = map[string]bool{
 	"identityfile": true, "certificatefile": true, "identitiesonly": true, "identityagent": true, "pkcs11provider": true,
 	"preferredauthentications": true, "pubkeyauthentication": true,
 	"pubkeyacceptedalgorithms": true, "pubkeyacceptedkeytypes": true, // 後者は前者の古い名前
-	"controlpath": true, "controlmaster": true, "loglevel": true,
+	"controlpath": true, "controlmaster": true, "loglevel": true, "fingerprinthash": true,
 	"remotecommand": true, "sessiontype": true,
 }
 
@@ -182,8 +182,9 @@ var loginOptions = map[string]bool{
 //   - ControlPath=none が無いと、既存の接続が使われて認証が行われないことがある。
 //   - パスワードなども許すのは、鍵より先にそれを求めるサーバー（AuthenticationMethods password,publickey）で、
 //     鍵を試す段階まで進めるため。
+//   - FingerprintHash=sha256 が無いと、ssh_config で md5 にしている場合に、案内する指紋と形式が合わない。
 var verifyArgs = []string{"-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none", "-o", "PubkeyAuthentication=yes",
-	"-o", "PreferredAuthentications=publickey,keyboard-interactive,password", "-o", "ControlPath=none"}
+	"-o", "PreferredAuthentications=publickey,keyboard-interactive,password", "-o", "ControlPath=none", "-o", "FingerprintHash=sha256"}
 
 // verboseKeyTypes は、ssh -v が鍵の種類として表示する名前。証明書は同じ指紋で "ED25519-CERT" のように
 // 表示されるので、指紋と並べて示し、鍵そのものが受け付けられたことを見分けられるようにする。
@@ -243,7 +244,12 @@ func verifyHint(pubKey, keySource string, o sshOptions, overrides []string) stri
 		}
 		args = append(args, "-o", v)
 	}
-	args = append(args, o.dest, "exit")
+	dest := o.dest
+	if _, ok := quoteForAnyShell(dest); !ok {
+		notes = append(notes, "Replace HOST with "+dest+", quoted for your shell.")
+		dest = "HOST"
+	}
+	args = append(args, dest, "exit")
 	for i, a := range args {
 		if quoted, ok := quoteForAnyShell(a); ok && i != 1 { // 1 は key で、もう囲んである
 			args[i] = quoted
