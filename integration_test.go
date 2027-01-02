@@ -386,6 +386,80 @@ func testKeyAuthAfterDeploy(t *testing.T, priv any) {
 	}
 }
 
+// keyFileStateExpr は、鍵ファイルの内容と、鍵ファイル・ディレクトリの所有者と ACL を 1 行で返す
+// PowerShell 片。エラーのときに何も変わっていないことを比べるため。
+const keyFileStateExpr = "; Write-Output ('STATE:' + (Get-FileHash $keyFile).Hash + ' ' + (Get-Acl $keyFile).Sddl + ' ' + (Get-Acl (Split-Path -Parent $keyFile)).Sddl)"
+
+// TestIntegration_RejectedKeyFile は、sshd が無視する状態の鍵ファイルに対して、何も変えずに失敗し、
+// 案内したコマンドで直ることを確かめる（Issue #52）。
+func TestIntegration_RejectedKeyFile(t *testing.T) {
+	env := loadTestEnv(t)
+	conn := testConn(t, env)
+	isAdmin := resolveExpectedTarget(t, conn)
+	keyFileExpr := remoteKeyFileExpr(isAdmin)
+	restore := backupRemoteKeyFile(t, conn, keyFileExpr)
+	defer restore()
+
+	existing := newTestPubKeyBlob(t) + " ssh-pushkey-itest"
+	if err := DeployKey(conn, existing, false); err != nil {
+		t.Fatalf("key deployment failed: %v", err)
+	}
+
+	// 余分な主体には、どの Windows にもある Guests グループを使う。
+	const other = "S-1-5-32-546"
+	tests := []struct {
+		name, breakCmd, fixCmd string
+		adminOnly              bool // 所有者を他人に変えるには管理者権限が要る
+	}{
+		{"writer", "icacls $keyFile /grant '*" + other + ":(W)'", `/remove:g "*` + other + `"`, false},
+		{"owner", "icacls $keyFile /setowner '*" + other + "'", `/setowner "*S-1-5-32-544"`, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if tt.adminOnly && !isAdmin {
+				t.Skip("needs an administrator account")
+			}
+			fix := "; icacls $keyFile " + tt.fixCmd + " | Out-Null"
+			defer func() {
+				if _, err := conn.runPowerShell(keyFileExpr + fix); err != nil {
+					t.Errorf("failed to restore the key file permissions (manual cleanup may be required): %v", err)
+				}
+			}()
+			before, err := conn.runPowerShell(keyFileExpr + "; " + tt.breakCmd + " | Out-Null" + keyFileStateExpr)
+			if err != nil || !strings.Contains(markerValue(before, "STATE:"), "BG") { // BG は SDDL での Guests
+				t.Fatalf("failed to change the key file permissions: %v\noutput:\n%s", err, before)
+			}
+
+			for _, run := range []struct {
+				name, key string
+				dryRun    bool
+			}{
+				{"new key", newTestPubKeyBlob(t) + " ssh-pushkey-itest-new", false},
+				{"existing key", existing, false},
+				{"dry-run", existing, true},
+			} {
+				if err := DeployKey(conn, run.key, run.dryRun); err == nil || !strings.Contains(err.Error(), tt.fixCmd) {
+					t.Errorf("%s: err = %v, want it to suggest %s", run.name, err, tt.fixCmd)
+				}
+			}
+			after, err := conn.runPowerShell(keyFileExpr + keyFileStateExpr)
+			if err != nil {
+				t.Fatalf("read key file state: %v", err)
+			}
+			if b, a := markerValue(before, "STATE:"), markerValue(after, "STATE:"); a != b {
+				t.Errorf("a rejected key file must not be changed\nbefore: %s\nafter:  %s", b, a)
+			}
+
+			if _, err := conn.runPowerShell(keyFileExpr + fix); err != nil {
+				t.Fatalf("the suggested command failed: %v", err)
+			}
+			if err := DeployKey(conn, existing, false); err != nil {
+				t.Errorf("deployment should succeed after the suggested command: %v", err)
+			}
+		})
+	}
+}
+
 func TestIntegration_DeployKey(t *testing.T) {
 	env := loadTestEnv(t)
 

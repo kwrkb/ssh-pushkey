@@ -90,6 +90,81 @@ func TestBuildDeployScript_ACLPerTarget(t *testing.T) {
 	}
 }
 
+// 鍵ファイルの検査は、重複判定と dry-run の分岐より前にあること。登録済みの鍵でも dry-run でも知らせるため。
+func TestBuildDeployScript_ChecksKeyFileFirst(t *testing.T) {
+	script := buildDeployScript("ssh-ed25519 AAAA test", "ssh-ed25519 AAAA", true)
+	check := strings.Index(script, `Write-Output "KEYFILE_REJECTED:$keyFile"`)
+	if check < 0 || check > strings.Index(script, "$exists = $false") || check > strings.Index(script, "if ($dryRun) {") {
+		t.Errorf("the key file check must come before the duplicate check and the dry-run block\n\nscript:\n%s", script)
+	}
+}
+
+// TestKeyFileProblems は、所有者と ACE の判定を実際の PowerShell で動かして確かめる。
+func TestKeyFileProblems(t *testing.T) {
+	const system, admins, self, other, other2 = "S-1-5-18", "S-1-5-32-544", "S-1-5-21-1-1001", "S-1-5-21-1-1002", "S-1-5-21-1-1003"
+	const full, readExec, write, appendOnly, deleteOnly = "2032127", "1179817", "1048854", "4", "65536"
+	tests := []struct {
+		name, owner string
+		aces        []string
+		want        string
+	}{
+		{"clean", admins, []string{system + "|" + full, admins + "|" + full, self + "|" + full}, ""},
+		{"owned by the user", self, nil, ""},
+		{"other owner", other, []string{system + "|" + full}, "KEYFILE_OWNER:" + other},
+		{"other can write", admins, []string{other + "|" + write}, "KEYFILE_WRITER:" + other},
+		{"other can append", admins, []string{other + "|" + appendOnly}, "KEYFILE_WRITER:" + other},
+		{"other can only read", admins, []string{other + "|" + readExec}, ""},
+		{"other can only delete", admins, []string{other + "|" + deleteOnly}, ""},
+		{"generic rights are negative numbers", admins, []string{other + "|-2147483648"}, ""},
+		{"same account twice", admins, []string{other + "|" + write, other + "|" + full}, "KEYFILE_WRITER:" + other},
+		{"owner and two accounts", other, []string{other + "|" + full, self + "|" + full, other2 + "|" + full},
+			"KEYFILE_OWNER:" + other + " KEYFILE_WRITER:" + other + " KEYFILE_WRITER:" + other2},
+	}
+	var sb strings.Builder
+	sb.WriteString("$ErrorActionPreference = 'Stop'\n" + keyFileCheckFunction)
+	for i, tt := range tests {
+		aces := "@()"
+		if len(tt.aces) > 0 {
+			aces = "@('" + strings.Join(tt.aces, "', '") + "')"
+		}
+		fmt.Fprintf(&sb, "Write-Output ('CASE%d:[' + (@(Get-KeyFileProblems '%s' %s @('%s', '%s', '%s')) -join ' ') + ']')\n",
+			i, tt.owner, aces, system, admins, self)
+	}
+	out, err := runLocalPowerShell(t, sb.String())
+	if err != nil {
+		t.Fatalf("PowerShell failed: %v\noutput:\n%s", err, out)
+	}
+	for i, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := markerValue(out, fmt.Sprintf("CASE%d:", i)); got != "["+tt.want+"]" {
+				t.Errorf("got %s, want [%s]", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestKeyFileRejectedError(t *testing.T) {
+	const noise = "#< CLIXML\r\n<Objs Version=\"1.1.0.1\"></Objs>\r\n"
+	admin := keyFileRejectedError(noise + "KEYFILE_OWNER:S-1-5-21-9|\r\nKEYFILE_WRITER:S-1-5-21-2|PC\\bob\r\n" +
+		`KEYFILE_REJECTED:C:\ProgramData\ssh\administrators_authorized_keys` + "\r\n").Error()
+	for _, want := range []string{
+		"Nothing was changed",
+		"unknown account (S-1-5-21-9) owns the file",
+		`icacls "C:\ProgramData\ssh\administrators_authorized_keys" /setowner "*S-1-5-32-544"`,
+		`PC\bob (S-1-5-21-2) can write to the file`,
+		`icacls "C:\ProgramData\ssh\administrators_authorized_keys" /remove:g "*S-1-5-21-2"`,
+		"2.0.1 and earlier",
+	} {
+		if !strings.Contains(admin, want) {
+			t.Errorf("message should contain %q, got:\n%s", want, admin)
+		}
+	}
+	user := keyFileRejectedError("KEYFILE_WRITER:S-1-5-21-2|PC\\bob\r\n" + `KEYFILE_REJECTED:C:\Users\a\.ssh\authorized_keys`).Error()
+	if strings.Contains(user, "2.0.1 and earlier") {
+		t.Errorf("earlier versions did not cause this for a user's own file, got:\n%s", user)
+	}
+}
+
 func TestBuildDeployScript_EscapesSingleQuotes(t *testing.T) {
 	pubKey := "ssh-ed25519 AAAAC3 it's a test"
 	script := buildDeployScript(pubKey, "ssh-ed25519 AAAAC3", false)
@@ -539,6 +614,8 @@ func TestDeployKey_Results(t *testing.T) {
 		{"dry-run", fakeSSH{Output: target + "DRY_RUN_TARGET:C:\\x\r\nDRY_RUN_DUP:False\r\n"}, true, ""},
 		{"directory ACL failure", fakeSSH{Output: target + "ACL_SET_FAILED_DIR|denied\r\n", Exit: 1}, false, "directory ACL: denied"},
 		{"file ACL failure", fakeSSH{Output: target + "ACL_SET_FAILED_FILE|denied\r\n", Exit: 1}, false, "key file ACL: denied"},
+		{"key file rejected", fakeSSH{Output: "#< CLIXML\r\n" + target + "KEYFILE_WRITER:S-1-5-21-2|PC\\bob\r\nKEYFILE_REJECTED:C:\\x\r\n", Exit: 1}, false, "/remove:g \"*S-1-5-21-2\""},
+		{"key file rejected in dry-run", fakeSSH{Output: target + "KEYFILE_OWNER:S-1-5-21-2|\r\nKEYFILE_REJECTED:C:\\x\r\n", Exit: 1}, true, "would not accept your key from C:\\x"},
 		{"script error", fakeSSH{Output: target, Exit: 1}, false, "remote script failed"},
 		{"not windows", fakeSSH{Output: "NOT_WINDOWS\n", Exit: 1}, false, errNoRemotePowerShell.Error()},
 		// 終了コードが 0 でも、結果が届いていなければ成功にしない。

@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- Deploying a key to the shared `administrators_authorized_keys` no longer locks other administrators out of key login. The tool gave the deploying administrator personal full control of the file, and sshd ignores the file for everyone else when a single account other than the one logging in can write to it. Once two administrators had deployed a key, neither could log in with one. Only `SYSTEM` and `Administrators` now get access, as Microsoft documents, and the ACL of `C:\ProgramData\ssh` is no longer changed. All earlier versions are affected, including 1.9.5. **To repair a server,** deploy again with this version: it removes your own entry, and lists the entries of other administrators with the commands that remove them.
+- The tool no longer reports success when sshd will not accept the key because of the permissions of an existing key file. If another account owns the file or can write to it, the tool now changes nothing, lists the accounts with the `icacls` commands that fix it, and exits with an error. This also applies to keys that are already there and to `--dry-run`. Hosts that set `StrictModes no` get this error too, although sshd would accept the file there.
+
 ## [2.0.1] - 2027-01-02
 
 ### Fixed

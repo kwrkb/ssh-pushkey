@@ -69,8 +69,9 @@ make itest-all     # admin → user の順で両方
 
 - SSH 経由の PowerShell 実行は `sshConn.runPowerShell` を通す。1 本ごとにログインが 1 回起きるので、1 回の配置で送るスクリプトは 1 本にまとめる。標準エラーは `ssh` の案内も出るので、取り込まずに画面へ流す。コマンドラインに載せるのは固定長の起動部（`-EncodedCommand`、UTF-16LE Base64）だけで、スクリプト本体は標準入力で渡す（既定シェルの `cmd.exe` は 8,191 文字が上限）。応答が返らなくなるのを避けるため、起動部の `-InputFormat None`・1 行だけの読み取り・必ず通る `exit` は外さない。最初に出す `loginMarker` で、ログインの完了を知る（経緯は `LESSONS.md` 2027-01-01）
 - 外から来た文字列（鍵のコメントなど）を PowerShell の単一引用符文字列に埋め込むときは `escapePowerShellSingleQuoted` を通す（PowerShell は曲がった引用符も区切りとみなす）
-- ACL は `.ssh` ディレクトリと鍵ファイルの両方に設定する
-- ACE は**必ず SID で指定**（言語非依存のため名前指定にしない）: `*S-1-5-18`（SYSTEM）/ `*S-1-5-32-544`（Administrators）/ `*${userSid}`（実行ユーザー、実行時に取得）の 3 つ
+- ACL は、一般ユーザー側では `.ssh` ディレクトリと鍵ファイルの両方に設定する。管理者側では鍵ファイルだけに設定し、`C:\ProgramData\ssh` の ACL は変えない
+- ACE は**必ず SID で指定**（言語非依存のため名前指定にしない）: `*S-1-5-18`（SYSTEM）/ `*S-1-5-32-544`（Administrators）/ `*${userSid}`（実行ユーザー、実行時に取得）の 3 つ。`administrators_authorized_keys` には SYSTEM と Administrators だけを付ける（個人の ACE があると、sshd は他の管理者のログインでファイルごと無視する）
+- 既存の鍵ファイルは、何かを変更する前に `keyFileCheck` で調べる。sshd が無視する状態（信頼する主体以外が所有しているか書き込める）なら、直し方を示してエラーで終わる。余分な ACE は黙って取り除かない
 - `authorized_keys` は BOM なし UTF-8 で書き込む
 - 配置先は2択で分岐（`buildDeployScript` が生成するスクリプトの中で決める）: Admin 判定が真なら `C:\ProgramData\ssh\administrators_authorized_keys`、それ以外は `%USERPROFILE%\.ssh\authorized_keys`
 - Admin 判定（`targetDecision`。スクリプトの中で行う）は Administrators グループ所属だけでは決めない。`sshd -T -C <spec>` の `AuthorizedKeysFile` 出力（フォールバックで `sshd_config` の `Match Group administrators` ブロック）を見て、実際に administrators_authorized_keys が有効かどうかで判定する

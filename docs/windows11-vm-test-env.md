@@ -120,6 +120,15 @@ Add-LocalGroupMember -SID S-1-5-32-545 -Member pushuser    # Users
 Add-LocalGroupMember -SID S-1-5-32-545 -Member pushadmin   # Users
 ```
 
+管理者が複数いる場合の検証（`SSH_TEST_USER2`）には、管理者をもう 1 人作る。鍵だけでログインするので、パスワードは控えなくてよい。
+
+```powershell
+$b = New-Object byte[] 24; (New-Object Security.Cryptography.RNGCryptoServiceProvider).GetBytes($b)
+New-LocalUser pushadmin2 -PasswordNeverExpires -Password (ConvertTo-SecureString ('Aa1!' + [Convert]::ToBase64String($b)) -AsPlainText -Force)
+Add-LocalGroupMember -SID S-1-5-32-544 -Member pushadmin2   # Administrators
+Add-LocalGroupMember -SID S-1-5-32-545 -Member pushadmin2   # Users
+```
+
 コマンドの中の文字列はパスワードを聞くときの表示で、パスワードそのものではない。書き換えずに実行し、聞かれたらパスワードを入力する。
 上の書き方では 2 つのアカウントに同じパスワードが付く。分けたい場合は、アカウントごとに `Read-Host` を実行する。
 
@@ -232,5 +241,6 @@ ACE が空のファイルも持ち主は ACL を付け直せるので、付け�
 | 2027-01-02 | `pushadmin` / `pushuser` | admin / user | 応答待ちの上限と、後始末の再接続を加えたコードで、両アカウントとも 12 件すべて PASS。この後、上限の秒数だけを 60 から 180 に変えて v1.9.5 とした |
 | 2027-01-02 | `pushadmin` / `pushuser` | admin / user | v2（接続を `ssh` に任せ、配置を 1 本のスクリプトにまとめた版）で、両アカウントとも 11 件すべて PASS（2 アカウント同時実行）。クライアントは WSL の `ssh`。この後に変えたのは、中断時と端末が無いときの表示だけ |
 | 2027-01-02 | `pushadmin` / `pushuser` | admin / user | 統合テストではなく、Windows のクライアントからの手動確認。rc.1 と同じコードをビルドした exe を、ホストの PowerShell から `ssh.exe`（OpenSSH_for_Windows_10.4）で実行した。両アカウントとも、パスワードを入力して Ed25519 の鍵を配置し、配置先は期待値どおり。配置前に拒否された鍵で、配置後はログインできた。鍵ファイルの ACE は SYSTEM・Administrators・本人の 3 つだけで、BOM は無い。再実行は登録済みと判定し、鍵は増えない。入力待ちが長いと、ログイン前に接続が切れて失敗した（鍵は配置されず、やり直して成功）。チェックポイントには戻していない |
+| 2027-01-02 | `pushadmin` / `pushadmin2` / `pushuser` | admin / user | Issue #50・#52 の再現。v2.0.1 では、管理者が配置するともう 1 人の管理者が鍵でログインできず、2 人とも配置すると 2 人ともできなくなった。一般ユーザー側でも、別のアカウントの書き込み ACE や所有権があると、配置は成功と表示されるのにログインできなかった（読み取りだけの ACE は問題なし）。修正後のコードでは、`SSH_TEST_USER2=pushadmin2` を付けて両アカウントとも 12 件すべて PASS（一般ユーザー側の所有者の確認だけはスキップ） |
 
 環境: Windows 11 Pro（English）、OpenSSH_for_Windows_9.5、既定の `sshd_config`（管理者用ブロックは有効）。
