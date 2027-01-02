@@ -139,6 +139,15 @@ Add-LocalGroupMember -SID S-1-5-32-545 -Member pushadmin2   # Users
 チェックポイントは、ファイアウォールの設定まで仮想マシン側の作業をすべて終えてから取る。
 先に取ると、そこへ戻したときに設定が消える。
 
+その前に、仮想マシン内の管理者 PowerShell で、.NET の事前コンパイルを終わらせておく（1 分ほど）。
+済んでいないと PowerShell の起動が遅く、統合テストの時間が 3 倍近くになる（「所要時間」を参照）。
+
+```powershell
+& "$env:windir\Microsoft.NET\Framework64\v4.0.30319\ngen.exe" executeQueuedItems
+```
+
+続けて、ホスト側で IP アドレスの確認とチェックポイントの作成を行う。
+
 ```powershell
 (Get-VMNetworkAdapter -VMName pushkey-win11).IPAddresses
 Checkpoint-VM -Name pushkey-win11 -SnapshotName "clean-ssh"
@@ -229,9 +238,25 @@ ACE が空のファイルも持ち主は ACL を付け直せるので、付け�
 
 ### 所要時間
 
-全件を 2 アカウント同時に回すと、8 コアで約 6 分 40 秒、2 コアで約 10 分半かかった（2027-01-02、13 件ずつ。2 コアの回は、ほかの確認も同時に動いていた）。
-2 コアでは CPU 使用率が 100% に張り付いた。8 コアでは中央値 45%、最大 73% で、4 コア分を超える時間が 3 割あった。
-時間の多くは、スクリプト 1 本ごとの PowerShell の起動が占める。ログインは 1 回 1 秒ほど。
+全件を 2 アカウント同時に回したときの実測（2027-01-02、13 件ずつ）。
+
+| 仮想マシンの状態 | 所要時間 | CPU 使用率 |
+|---|---|---|
+| 2 コア | 約 10 分半（ほかの確認も同時に動いていた） | 100% に張り付き |
+| 8 コア | 6 分 39 秒 | 中央値 45%、最大 73% |
+| 8 コア、`ngen` の実行後 | 2 分 23 秒 | 中央値 67%、最大 100% |
+
+時間の多くは、スクリプト 1 本ごとの PowerShell の起動が占める。ログインは 1 回 0.4 秒ほど。
+これより大幅に遅いときは、仮想マシンの PowerShell が遅くなっていないかを先に調べる。
+
+```powershell
+Measure-Command { powershell -NoProfile -Command exit } | ForEach-Object TotalMilliseconds
+```
+
+1 秒を大きく超えるようなら、手順 7 の `ngen` を実行する。.NET の事前コンパイル済みのファイル（ネイティブイメージ）が古いと、
+PowerShell は起動のたびに自分自身をコンパイルし直す。作り直しは Windows が空き時間に行うが、テストのときだけ起動する仮想マシンでは終わらない。
+.NET の更新の後や、古いチェックポイントに戻した後に、また遅くなることがある。
+
 コア数は、仮想マシンを停止してから `Set-VMProcessor -VMName pushkey-win11 -Count 8` で変える。
 
 ## 検証記録
