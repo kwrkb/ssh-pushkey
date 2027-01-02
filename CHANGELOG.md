@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- After deploying a key, or finding it already there, the tool prints an `ssh -v` command that checks whether the server accepts the key. Look for the `Server accepts key:` line with the fingerprint shown, because a login alone may have used another key. The command keeps your `-p` and `-o` options, except those that choose the login key or the authentication method, and works in `cmd.exe`, PowerShell and bash. It is left out, with the fingerprint still shown, when the key came from ssh-agent, or when an option cannot be quoted the same way in all of these shells.
+
 ### Fixed
 
 - Deploying a key to the shared `administrators_authorized_keys` no longer locks other administrators out of key login. The tool gave the deploying administrator personal full control of the file, and sshd ignores the file for everyone else when a single account other than the one logging in can write to it. Once two administrators had deployed a key, neither could log in with one. Only `SYSTEM` and `Administrators` now get access, as Microsoft documents, and the ACL of `C:\ProgramData\ssh` is no longer changed. All earlier versions are affected, including 1.9.5. **To repair a server,** deploy again with this version: it removes your own entry, and lists the entries of other administrators with the commands that remove them.

@@ -83,6 +83,10 @@ still logs in, because the target is resolved on
 the remote host. On a real run the destination path is printed too, so you can
 confirm after the fact which file was written.
 
+After a real run, the tool prints an `ssh -v` command that checks whether the
+server accepts the key, and the fingerprint to look for. Compare the fingerprint
+instead of just logging in, because a login can also succeed with another key.
+
 ### Examples
 
 ```bash

@@ -432,3 +432,85 @@ func TestReadPubKey_WrongFiles(t *testing.T) {
 		t.Errorf("private key: err = %v", err)
 	}
 }
+
+func TestQuoteForAnyShell(t *testing.T) {
+	tests := []struct {
+		in, want string // want が空なら、囲めないと判断すること
+	}{
+		{"user@192.168.1.10", "user@192.168.1.10"},
+		{"C:/Users/me/.ssh/id_ed25519", "C:/Users/me/.ssh/id_ed25519"},
+		{"C:/Users/John Smith/.ssh/id", `"C:/Users/John Smith/.ssh/id"`},
+		{`DOMAIN\user@host`, `"DOMAIN\user@host"`},
+		{"a,b", `"a,b"`}, // PowerShell では配列になる
+		{"~/x", `"~/x"`},
+		{"山田/id", `"山田/id"`},
+		{"O'Neil", `"O'Neil"`},
+		{"a&b;c|d", `"a&b;c|d"`},
+		{"@x", `"@x"`}, // PowerShell では変数の展開になる
+		{"", `""`},
+		{`a"b`, ""}, {"a$b", ""}, {"a`b", ""}, {"a!b", ""}, {"%h:%p", ""}, {"a\u201cb", ""}, {"a\nb", ""},
+		{`//server\\share`, ""}, {`dir\`, ""},
+	}
+	for _, tt := range tests {
+		if got, ok := quoteForAnyShell(tt.in); got != tt.want || ok != (tt.want != "") {
+			t.Errorf("quoteForAnyShell(%q) = %q, %v; want %q", tt.in, got, ok, tt.want)
+		}
+	}
+}
+
+func TestVerifyHint(t *testing.T) {
+	dir := t.TempDir()
+	withPrivate, pubOnly := filepath.Join(dir, "id_a"), filepath.Join(dir, "id_b.pub")
+	for _, f := range []string{withPrivate, withPrivate + ".pub", pubOnly} {
+		if err := os.WriteFile(f, []byte("x"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	key := newTestPubKeyBlob(t) + " x@y"
+	pk, _, _, _, err := ssh.ParseAuthorizedKey([]byte(key))
+	if err != nil {
+		t.Fatal(err)
+	}
+	quoted := func(p string) string {
+		q, ok := quoteForAnyShell(filepath.ToSlash(p))
+		if !ok {
+			t.Skipf("the temporary folder %s cannot be shown in a command", p)
+		}
+		return q
+	}
+	const fixed = " -o IdentitiesOnly=yes -o IdentityAgent=none -o PreferredAuthentications=publickey -o ControlPath=none"
+	const noPrivate = "private key was not found"
+
+	tests := []struct {
+		name, source string
+		port         int
+		options      []string
+		want         []string
+		banned       []string
+	}{
+		{"private key next to .pub", withPrivate + ".pub", 0, nil,
+			[]string{"ssh -v -i " + quoted(withPrivate) + fixed + " u@h exit\n"}, []string{noPrivate, " -p "}},
+		{"only .pub", pubOnly, 0, nil, []string{"ssh -v -i " + quoted(pubOnly) + fixed + " u@h exit\n", noPrivate}, nil},
+		{"port and options", withPrivate + ".pub", 2222,
+			[]string{"ProxyJump=bastion", "IdentityFile=~/.ssh/old", "identitiesonly yes", " PreferredAuthentications = password", "LogLevel=ERROR", "ConnectTimeout 5"},
+			[]string{fixed + ` -p 2222 -o ProxyJump=bastion -o "ConnectTimeout 5" u@h exit` + "\n"},
+			[]string{"old", "password", "LogLevel", "identitiesonly yes"}},
+		{"from ssh-agent", agentKeySource, 0, nil, []string{"log in with ssh -v"}, []string{"-i ", noPrivate}},
+		{"option no shell agrees on", withPrivate + ".pub", 0, []string{"ProxyCommand=nc %h %p"}, []string{"using ssh -v"}, []string{"ProxyCommand", "-i "}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := verifyHint(key, tt.source, "u@h", tt.port, tt.options)
+			for _, want := range append(tt.want, ssh.FingerprintSHA256(pk), "Server accepts key:") {
+				if !strings.Contains(got, want) {
+					t.Errorf("hint should contain %q, got:\n%s", want, got)
+				}
+			}
+			for _, banned := range tt.banned {
+				if strings.Contains(got, banned) {
+					t.Errorf("hint must not contain %q, got:\n%s", banned, got)
+				}
+			}
+		})
+	}
+}

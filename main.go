@@ -161,7 +161,90 @@ func main() {
 		fmt.Println("=> [DRY-RUN] Preview complete; no changes were made")
 	} else {
 		fmt.Println("=> Key deployment completed!")
+		fmt.Print(verifyHint(pubKey, keySource, dest, sshPort, options))
 	}
+}
+
+// loginOptions は、確認用のコマンドに引き継がない -o。ログインに使う鍵や認証方式を変えたり、
+// 確かめる行を消したりする。
+var loginOptions = map[string]bool{
+	"identityfile": true, "certificatefile": true, "identitiesonly": true, "identityagent": true,
+	"preferredauthentications": true, "pubkeyauthentication": true,
+	"controlpath": true, "controlmaster": true, "loglevel": true,
+}
+
+// verifyHint は、配置した鍵を sshd が受け付けるかを、利用者が確かめるための案内を返す。
+//
+// ログインできたかどうかでは、別の鍵で通った場合と見分けられない。sshd は鍵を受け付ける時点で
+// 「Server accepts key:」を返すので、その行の指紋で確かめてもらう。秘密鍵が無くても、ここまでは進む。
+// IdentityAgent=none が無いと、ssh_config の IdentityFile の鍵が agent にあるとき、-i の鍵より先に使われる。
+// ControlPath=none が無いと、既存の接続が使われて認証が行われないことがある。
+func verifyHint(pubKey, keySource, dest string, port int, options []string) string {
+	pk, _, _, _, err := ssh.ParseAuthorizedKey([]byte(pubKey))
+	if err != nil {
+		return ""
+	}
+	look := "   It does if the output has a \"Server accepts key:\" line with this fingerprint:\n     " + ssh.FingerprintSHA256(pk) + "\n"
+
+	if keySource == agentKeySource {
+		return "=> To check that the server accepts this key, log in with ssh -v.\n" + look
+	}
+
+	keyPath, hasPrivate := strings.CutSuffix(keySource, ".pub")
+	if hasPrivate {
+		info, err := os.Stat(keyPath)
+		hasPrivate = err == nil && info.Mode().IsRegular()
+	}
+	if !hasPrivate {
+		keyPath = keySource
+		look += "   The private key was not found next to the .pub file, so ssh may end with \"Permission denied\" after that line.\n"
+	}
+
+	args := []string{"ssh", "-v", "-i", filepath.ToSlash(keyPath), "-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none",
+		"-o", "PreferredAuthentications=publickey", "-o", "ControlPath=none"}
+	if port != 0 {
+		args = append(args, "-p", fmt.Sprint(port))
+	}
+	for _, o := range options {
+		name := strings.TrimSpace(o)
+		if i := strings.IndexAny(name, "= \t"); i >= 0 {
+			name = name[:i]
+		}
+		if !loginOptions[strings.ToLower(name)] {
+			args = append(args, "-o", o)
+		}
+	}
+	args = append(args, dest, "exit")
+	for i, a := range args {
+		quoted, ok := quoteForAnyShell(a)
+		if !ok {
+			return "=> To check that the server accepts this key, log in with it using ssh -v.\n" + look
+		}
+		args[i] = quoted
+	}
+	return "=> To check that the server accepts this key, run:\n     " + strings.Join(args, " ") + "\n" + look
+}
+
+// quoteForAnyShell は s を、cmd.exe・PowerShell・bash のどれに貼り付けても同じ 1 つの引数になる形にする。
+// 二重引用符で囲んでも、どれかのシェルが解釈する文字があれば false を返す。PowerShell は曲がった
+// 二重引用符も区切りとみなし、bash は連続した \ と末尾の \ を変える。
+func quoteForAnyShell(s string) (string, bool) {
+	plain := s != ""
+	for _, r := range s {
+		if r < ' ' || r == 0x7f || strings.ContainsRune("\"$`!%\u201c\u201d\u201e", r) {
+			return "", false
+		}
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || strings.ContainsRune("_./:=@+-", r)) {
+			plain = false
+		}
+	}
+	if plain && s[0] != '@' {
+		return s, true
+	}
+	if strings.Contains(s, `\\`) || strings.HasSuffix(s, `\`) {
+		return "", false
+	}
+	return `"` + s + `"`, true
 }
 
 // extraArgsError は、接続先の後ろに引数が続いたときのエラーを返す。flag は接続先で解析をやめるので、
@@ -200,6 +283,9 @@ func loginHint(err error, conn *sshConn) string {
 	return ""
 }
 
+// agentKeySource は、鍵を ssh-agent から選んだときに resolveKey が返す source。
+const agentKeySource = "(ssh-agent)"
+
 // resolveKey returns the public key content and a human-readable source.
 // If explicitPath is non-empty, it reads from that file.
 // Otherwise it tries ssh-agent first, then falls back to the newest
@@ -215,7 +301,7 @@ func resolveKey(explicitPath string) (key, source string, err error) {
 	}
 
 	if k, ok := keyFromAgent(); ok {
-		return k, "(ssh-agent)", nil
+		return k, agentKeySource, nil
 	}
 
 	path, err := findNewestPubKey()
