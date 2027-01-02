@@ -17,7 +17,10 @@ echo "=> User is in Administrators group"
 echo "=> administrators_authorized_keys is enabled (sshd -T)"
 echo '=> Key deployed to C:\ProgramData\ssh\administrators_authorized_keys'
 echo "=> Key deployment completed!"
-echo "=> To check that the server accepts this key, run:"
-echo "     ssh -v -i /home/me/.ssh/id_ed25519 -o IdentitiesOnly=yes -o IdentityAgent=none -o PreferredAuthentications=publickey -o ControlPath=none admin@192.168.1.10 exit"
-echo '   It does if the output has a "Server accepts key:" line with this fingerprint:'
-echo "     SHA256:Zm9yIGRlbW8gb25seSwgbm90IGEgcmVhbCBrZXkgISE"
+cat <<'EOF'
+=> To check that the server accepts this key, run:
+     ssh -v -i /home/me/.ssh/id_ed25519 -o IdentitiesOnly=yes -o IdentityAgent=none -o PubkeyAuthentication=yes -o "PreferredAuthentications=publickey,keyboard-interactive,password" -o ControlPath=none -o RemoteCommand=none -o SessionType=default admin@192.168.1.10 exit
+   It does if a "Server accepts key:" line with this key follows the last "Authenticating to" line:
+     ED25519 SHA256:Zm9yIGRlbW8gb25seSwgbm90IGEgcmVhbCBrZXkgISE
+   Only that line counts: a login can succeed with another key or a password.
+EOF

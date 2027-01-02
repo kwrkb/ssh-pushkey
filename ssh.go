@@ -24,13 +24,14 @@ import (
 // すべて ssh に任せる。スクリプト 1 本ごとに接続（とログイン）が 1 回起きるので、1 回の配置で
 // 送るスクリプトは 1 本にまとめること。
 type sshConn struct {
-	path    string    // ssh の実行ファイル
-	args    []string  // 接続先までの引数（この後ろにリモートのコマンドが付く）
-	dest    string    // 表示用の接続先
-	batch   bool      // 端末が無いので、ssh に入力を求めさせない
-	env     []string  // nil なら自分の環境を引き継ぐ
-	stderr  io.Writer // ssh とリモートの標準エラーの出力先
-	onLogin func()    // ログインが済み、リモートの PowerShell が動き始めたときに 1 度呼ぶ
+	path      string    // ssh の実行ファイル
+	args      []string  // 接続先までの引数（この後ろにリモートのコマンドが付く）
+	dest      string    // 表示用の接続先
+	batch     bool      // 端末が無いので、ssh に入力を求めさせない
+	overrides []string  // commandOverrides のうち、ssh が知っているもの
+	env       []string  // nil なら自分の環境を引き継ぐ
+	stderr    io.Writer // ssh とリモートの標準エラーの出力先
+	onLogin   func()    // ログインが済み、リモートの PowerShell が動き始めたときに 1 度呼ぶ
 }
 
 // sshOptions は接続の指定。port は明示されたときだけ 0 以外にし、それ以外は ssh_config に任せる。
@@ -52,7 +53,8 @@ func newSSHConn(o sshOptions) (*sshConn, error) {
 	// Windows の ssh は、使えるコンソールが無いと、何も表示しないまま入力を待ち続ける。
 	// 他の OS では ssh 自身がエラーで終わる。
 	batch := runtime.GOOS == "windows" && !term.IsTerminal(int(os.Stdin.Fd()))
-	return &sshConn{path: path, args: sshArgs(o, batch, supportedOverrides(path)), dest: o.dest, batch: batch, stderr: os.Stderr}, nil
+	overrides := supportedOverrides(path)
+	return &sshConn{path: path, args: sshArgs(o, batch, overrides), dest: o.dest, batch: batch, overrides: overrides, stderr: os.Stderr}, nil
 }
 
 // commandOverrides は、コマンドの実行と標準入力を妨げる ssh_config の設定を打ち消す。トンネル専用の
