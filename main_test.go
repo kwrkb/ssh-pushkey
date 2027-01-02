@@ -499,7 +499,7 @@ func TestVerifyHint(t *testing.T) {
 		{"port and options", withPrivate + ".pub", sshOptions{port: 2222, options: []string{"ProxyJump=bastion", "IdentityFile=~/.ssh/old",
 			"identitiesonly yes", " PreferredAuthentications = password", "LogLevel=ERROR", "PubkeyAcceptedAlgorithms=ssh-rsa", "PKCS11Provider=/x.so", "FingerprintHash=md5", "ConnectTimeout 5"}}, nil,
 			[]string{fixed + ` -p 2222 -o ProxyJump=bastion -o "ConnectTimeout 5" u@h exit` + "\n"},
-			[]string{"old", "= password", "LogLevel", "identitiesonly yes", "ssh-rsa", "x.so", "md5"}},
+			[]string{".ssh/old", "= password", "LogLevel", "identitiesonly yes", "ssh-rsa", "x.so", "md5"}},
 		{"from ssh-agent", agentKeySource, sshOptions{port: 2222}, nil, []string{"ssh -v -i KEY.pub" + fixed + " -p 2222 u@h exit\n", "save this line as KEY.pub", "     " + strings.TrimSuffix(key, " x@y") + "\n"}, []string{agentKeySource}},
 		{"option no shell agrees on", withPrivate + ".pub", sshOptions{options: []string{"ProxyCommand=nc %h %p", "ConnectTimeout=5"}}, nil,
 			[]string{fixed + " -o ConnectTimeout=5 u@h exit\n", "add your option -o ProxyCommand=nc %h %p,"}, nil},
