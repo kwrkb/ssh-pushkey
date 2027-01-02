@@ -432,3 +432,98 @@ func TestReadPubKey_WrongFiles(t *testing.T) {
 		t.Errorf("private key: err = %v", err)
 	}
 }
+
+func TestQuoteForAnyShell(t *testing.T) {
+	tests := []struct {
+		in, want string // want が空なら、囲めないと判断すること
+	}{
+		{"user@192.168.1.10", "user@192.168.1.10"},
+		{"C:/Users/me/.ssh/id_ed25519", "C:/Users/me/.ssh/id_ed25519"},
+		{"C:/Users/John Smith/.ssh/id", `"C:/Users/John Smith/.ssh/id"`},
+		{`DOMAIN\user@host`, `"DOMAIN\user@host"`},
+		{"a,b", `"a,b"`}, // PowerShell では配列になる
+		{"~/x", `"~/x"`},
+		{"山田/id", `"山田/id"`},
+		{"O'Neil", `"O'Neil"`},
+		{"a&b;c|d", `"a&b;c|d"`},
+		{"@x", `"@x"`}, // PowerShell では変数の展開になる
+		{"", `""`},
+		{`a"b`, ""}, {"a$b", ""}, {"a`b", ""}, {"a!b", ""}, {"%h:%p", ""}, {"a\u201cb", ""}, {"a\nb", ""},
+		{`//server\\share`, ""}, {`dir\`, ""},
+	}
+	for _, tt := range tests {
+		if got, ok := quoteForAnyShell(tt.in); got != tt.want || ok != (tt.want != "") {
+			t.Errorf("quoteForAnyShell(%q) = %q, %v; want %q", tt.in, got, ok, tt.want)
+		}
+	}
+}
+
+func TestVerifyHint(t *testing.T) {
+	dir := t.TempDir()
+	withPrivate, pubOnly := filepath.Join(dir, "id_a"), filepath.Join(dir, "id_b.pub")
+	for _, f := range []string{withPrivate, withPrivate + ".pub", pubOnly} {
+		if err := os.WriteFile(f, []byte("x"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	key := newTestPubKeyBlob(t) + " x@y"
+	pk, _, _, _, err := ssh.ParseAuthorizedKey([]byte(key))
+	if err != nil {
+		t.Fatal(err)
+	}
+	quoted := func(p string) string {
+		q, ok := quoteForAnyShell(filepath.ToSlash(p))
+		if !ok {
+			t.Skipf("the temporary folder %s cannot be shown in a command", p)
+		}
+		return q
+	}
+	const fixed = ` -o IdentitiesOnly=yes -o IdentityAgent=none -o PubkeyAuthentication=yes` +
+		` -o "PreferredAuthentications=publickey,keyboard-interactive,password" -o ControlPath=none -o FingerprintHash=sha256` +
+		` -o "PubkeyAcceptedKeyTypes=-*-cert-v01@openssh.com" -o PKCS11Provider=none`
+	const noPrivate, hostKey = "private key was not found", "verifies the host key"
+	overrides := []string{"RemoteCommand=none", "SessionType=default", "StdinNull=no", "ForkAfterAuthentication=no"}
+	const overridden = " -o RemoteCommand=none -o SessionType=default"
+
+	tests := []struct {
+		name, source string
+		o            sshOptions
+		overrides    []string
+		want         []string
+		banned       []string
+	}{
+		{"private key next to .pub", withPrivate + ".pub", sshOptions{}, overrides,
+			[]string{"ssh -v -i " + quoted(withPrivate) + fixed + overridden + " u@h exit\n"}, []string{noPrivate, hostKey, " -p ", "StdinNull"}},
+		{"old ssh", withPrivate + ".pub", sshOptions{}, nil, []string{fixed + " u@h exit\n"}, []string{"RemoteCommand"}},
+		{"only .pub", pubOnly, sshOptions{}, nil, []string{"ssh -v -i " + quoted(pubOnly) + fixed + " u@h exit\n", noPrivate}, nil},
+		{"port and options", withPrivate + ".pub", sshOptions{port: 2222, options: []string{"ProxyJump=bastion", "IdentityFile=~/.ssh/old",
+			"identitiesonly yes", " PreferredAuthentications = password", "LogLevel=ERROR", "PubkeyAcceptedAlgorithms=ssh-rsa", "PKCS11Provider=/x.so", "FingerprintHash=md5", "ConnectTimeout 5"}}, nil,
+			[]string{fixed + ` -p 2222 -o ProxyJump=bastion -o "ConnectTimeout 5" u@h exit` + "\n"},
+			[]string{"old", "= password", "LogLevel", "identitiesonly yes", "ssh-rsa", "x.so", "md5"}},
+		{"from ssh-agent", agentKeySource, sshOptions{port: 2222}, nil, []string{"ssh -v -i KEY.pub" + fixed + " -p 2222 u@h exit\n", "save this line as KEY.pub", "     " + strings.TrimSuffix(key, " x@y") + "\n"}, []string{agentKeySource}},
+		{"option no shell agrees on", withPrivate + ".pub", sshOptions{options: []string{"ProxyCommand=nc %h %p", "ConnectTimeout=5"}}, nil,
+			[]string{fixed + " -o ConnectTimeout=5 u@h exit\n", "add your option -o ProxyCommand=nc %h %p,"}, nil},
+		{"path no shell agrees on", "/a$b/id.pub", sshOptions{}, nil, []string{"ssh -v -i KEY -o", "Replace KEY with /a$b/id.pub,"}, nil},
+		{"destination no shell agrees on", withPrivate + ".pub", sshOptions{dest: "sales$account@h"}, nil,
+			[]string{fixed + " HOST exit\n", "Replace HOST with sales$account@h,"}, []string{"sales$account@h exit"}},
+		{"insecure", withPrivate + ".pub", sshOptions{insecure: true}, nil, []string{hostKey}, []string{"StrictHostKeyChecking"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if tt.o.dest == "" {
+				tt.o.dest = "u@h"
+			}
+			got := verifyHint(key, tt.source, tt.o, tt.overrides)
+			for _, want := range append(tt.want, "     ED25519 "+ssh.FingerprintSHA256(pk)+"\n", "Offering public key:", "Server accepts key:") {
+				if !strings.Contains(got, want) {
+					t.Errorf("hint should contain %q, got:\n%s", want, got)
+				}
+			}
+			for _, banned := range tt.banned {
+				if strings.Contains(got, banned) {
+					t.Errorf("hint must not contain %q, got:\n%s", banned, got)
+				}
+			}
+		})
+	}
+}

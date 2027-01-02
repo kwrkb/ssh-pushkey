@@ -44,7 +44,7 @@ $iso = "C:\Users\<you>\Downloads\<Win11_xxx_English_x64>.iso"
 
 New-VM -Name $vm -Generation 2 -MemoryStartupBytes 4GB `
   -NewVHDPath "C:\Hyper-V\$vm.vhdx" -NewVHDSizeBytes 64GB -SwitchName "Default Switch"
-Set-VMProcessor -VMName $vm -Count 2
+Set-VMProcessor -VMName $vm -Count 8   # 2 だと統合テストが CPU 待ちになる（下の「所要時間」）
 Set-VMMemory -VMName $vm -DynamicMemoryEnabled $false   # インストーラの 4GB 要件チェック対策
 
 # Windows 11 は TPM 2.0 必須
@@ -139,6 +139,15 @@ Add-LocalGroupMember -SID S-1-5-32-545 -Member pushadmin2   # Users
 チェックポイントは、ファイアウォールの設定まで仮想マシン側の作業をすべて終えてから取る。
 先に取ると、そこへ戻したときに設定が消える。
 
+その前に、仮想マシン内の管理者 PowerShell で、.NET の事前コンパイルを終わらせておく（1 分ほど）。
+済んでいないと PowerShell の起動が遅く、統合テストの時間が 3 倍近くになる（「所要時間」を参照）。
+
+```powershell
+& "$env:windir\Microsoft.NET\Framework64\v4.0.30319\ngen.exe" executeQueuedItems
+```
+
+続けて、ホスト側で IP アドレスの確認とチェックポイントの作成を行う。
+
 ```powershell
 (Get-VMNetworkAdapter -VMName pushkey-win11).IPAddresses
 Checkpoint-VM -Name pushkey-win11 -SnapshotName "clean-ssh"
@@ -227,6 +236,29 @@ Remove-Item -LiteralPath $d -Force
 
 ACE が空のファイルも持ち主は ACL を付け直せるので、付け直してから消す。`icacls /reset` は親に継承できる ACE が無いので効かない。
 
+### 所要時間
+
+全件を 2 アカウント同時に回したときの実測（2027-01-02、13 件ずつ）。
+
+| 仮想マシンの状態 | 所要時間 | CPU 使用率 |
+|---|---|---|
+| 2 コア | 約 10 分半（ほかの確認も同時に動いていた） | 100% に張り付き |
+| 8 コア | 6 分 39 秒 | 中央値 45%、最大 73% |
+| 8 コア、`ngen` の実行後 | 2 分 23 秒 | 中央値 67%、最大 100% |
+
+時間の多くは、スクリプト 1 本ごとの PowerShell の起動が占める。ログインは 1 回 0.4 秒ほど。
+これより大幅に遅いときは、仮想マシンの PowerShell が遅くなっていないかを先に調べる。
+
+```powershell
+Measure-Command { powershell -NoProfile -Command exit } | ForEach-Object TotalMilliseconds
+```
+
+1 秒を大きく超えるようなら、手順 7 の `ngen` を実行する。.NET の事前コンパイル済みのファイル（ネイティブイメージ）が古いと、
+PowerShell は起動のたびに自分自身をコンパイルし直す。作り直しは Windows が空き時間に行うが、テストのときだけ起動する仮想マシンでは終わらない。
+.NET の更新の後や、古いチェックポイントに戻した後に、また遅くなることがある。
+
+コア数は、仮想マシンを停止してから `Set-VMProcessor -VMName pushkey-win11 -Count 8` で変える。
+
 ## 検証記録
 
 | 日付 | アカウント | 期待値 | 結果 |
@@ -242,5 +274,8 @@ ACE が空のファイルも持ち主は ACL を付け直せるので、付け�
 | 2027-01-02 | `pushadmin` / `pushuser` | admin / user | v2（接続を `ssh` に任せ、配置を 1 本のスクリプトにまとめた版）で、両アカウントとも 11 件すべて PASS（2 アカウント同時実行）。クライアントは WSL の `ssh`。この後に変えたのは、中断時と端末が無いときの表示だけ |
 | 2027-01-02 | `pushadmin` / `pushuser` | admin / user | 統合テストではなく、Windows のクライアントからの手動確認。rc.1 と同じコードをビルドした exe を、ホストの PowerShell から `ssh.exe`（OpenSSH_for_Windows_10.4）で実行した。両アカウントとも、パスワードを入力して Ed25519 の鍵を配置し、配置先は期待値どおり。配置前に拒否された鍵で、配置後はログインできた。鍵ファイルの ACE は SYSTEM・Administrators・本人の 3 つだけで、BOM は無い。再実行は登録済みと判定し、鍵は増えない。入力待ちが長いと、ログイン前に接続が切れて失敗した（鍵は配置されず、やり直して成功）。チェックポイントには戻していない |
 | 2027-01-02 | `pushadmin` / `pushadmin2` / `pushuser` | admin / user | Issue #50・#52 の再現。v2.0.1 では、管理者が配置するともう 1 人の管理者が鍵でログインできず、2 人とも配置すると 2 人ともできなくなった。一般ユーザー側でも、別のアカウントの書き込み ACE や所有権があると、配置は成功と表示されるのにログインできなかった（読み取りだけの ACE は問題なし）。修正後のコードでは、`SSH_TEST_USER2=pushadmin2` を付けて両アカウントとも 12 件すべて PASS（一般ユーザー側の所有者の確認だけはスキップ） |
+| 2027-01-02 | `pushadmin` / `pushuser` | admin / user | Issue #51 の再現と修正の確認。v2.0.1 では、UTF-16 のファイルの鍵でログインできないのに「登録済み」で成功した。UTF-8 BOM 付きのファイルは、1 行目の鍵でも追記した鍵でもログインできた。修正後のコードでは両アカウントとも 13 件すべて PASS。一般ユーザー側で所有者が別のアカウントの場合は、手動で確認した |
+| 2027-01-02 | `pushuser` | user | 統合テストではなく、Issue #53 の確認用コマンドの手動確認。Windows 用の exe で配置し、表示されたコマンドを cmd（OpenSSH 9.5 と 10.4）・Windows PowerShell 5.1・PowerShell 7・Git Bash でそのまま実行した。空白を含むパスでも、すべて `Server accepts key:` に配置した鍵の指紋が出た。鍵ファイルを消すと、この行は出なかった。macOS では確かめていない。この後にレビューの指摘でオプションを増やし、同じ 4 つのシェルで、手元の Linux の sshd に対して確かめ直した |
+| 2027-01-02 | `pushadmin` / `pushadmin2` / `pushuser` | admin / user | Issue #50〜#53 とコードレビューの指摘の修正をすべて入れたコードで、両アカウントとも 13 件すべて PASS（一般ユーザー側の所有者と、削除されたアカウントの確認はスキップ）。日本語名のアカウントを一時的に作って `pushuser` の鍵ファイルに権限を付け、名前が化けずに表示されることと、そのアカウントを消した後に、表示されたコマンドで直って鍵でログインできることを手動で確認した |
 
 環境: Windows 11 Pro（English）、OpenSSH_for_Windows_9.5、既定の `sshd_config`（管理者用ブロックは有効）。
